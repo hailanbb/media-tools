@@ -10,7 +10,7 @@ import posixpath
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.moviepilot import MoviePilotClient
@@ -121,6 +121,7 @@ class _StorageProbeCache:
         file_path: str,
     ) -> dict[str, Any]:
         """核查单个远程文件的真实存在性、体积、mtime 与同目录清单（用于清点伴随字幕）。"""
+        st_name = storage or "local"
         norm = normalize_file_path(file_path)
         if not norm:
             return {
@@ -131,10 +132,12 @@ class _StorageProbeCache:
                 "entry": None,
                 "siblings": [],
                 "error": "",
+                "storage": st_name,
+                "checked_dir": "",
             }
-        parent = posixpath.dirname(norm)
+        parent = posixpath.dirname(norm) or "/"
         basename = posixpath.basename(norm)
-        ok, entries, err = await self.list_dir(storage, parent)
+        ok, entries, err = await self.list_dir(st_name, parent)
         if not ok:
             return {
                 "healthy": False,
@@ -144,6 +147,8 @@ class _StorageProbeCache:
                 "entry": None,
                 "siblings": [],
                 "error": err,
+                "storage": st_name,
+                "checked_dir": parent,
             }
 
         hit = None
@@ -158,7 +163,7 @@ class _StorageProbeCache:
         if hit is None and not entries:
             grandparent = posixpath.dirname(parent)
             if grandparent and grandparent != parent:
-                gp_ok, _, gp_err = await self.list_dir(storage, grandparent)
+                gp_ok, _, gp_err = await self.list_dir(st_name, grandparent)
                 if not gp_ok:
                     return {
                         "healthy": False,
@@ -168,6 +173,8 @@ class _StorageProbeCache:
                         "entry": None,
                         "siblings": [],
                         "error": gp_err,
+                        "storage": st_name,
+                        "checked_dir": grandparent,
                     }
 
         mtime_dt = None
@@ -185,6 +192,8 @@ class _StorageProbeCache:
             "entry": sanitize_fileitem(hit) if hit else None,
             "siblings": entries,
             "error": "",
+            "storage": st_name,
+            "checked_dir": parent,
         }
 
     async def find_subsequent_success(
@@ -391,6 +400,16 @@ async def reset_baseline(
         baseline.last_scanned_at = now
         baseline.last_scan_truncated = False
         baseline.last_scan_summary_json = "{}"
+        _save_scan_cursor(
+            baseline,
+            {
+                "latest_checked_id": target_baseline_id,
+                "pending_gaps": [],
+                "seen_history_ids": [],
+                "last_total": 0,
+                "last_head_only": False,
+            },
+        )
         baseline.updated_at = now
 
     await db.commit()
@@ -402,6 +421,75 @@ async def reset_baseline(
         "cleared_items": cleared_items,
         "message": f"已重设接管基线至 #{target_baseline_id}（清理旧记录 {cleared_items} 条），后续仅接管此起点之后的新失败。",
     }
+
+
+def _load_scan_cursor(baseline: TransferRepairBaseline) -> dict[str, Any]:
+    """从 baseline.config_json 读取断点续扫双游标状态（兼容旧库无新增列迁移）。"""
+    try:
+        cfg = json.loads(baseline.config_json or "{}")
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except Exception:
+        cfg = {}
+    sc = cfg.get("scan_cursor")
+    if not isinstance(sc, dict):
+        sc = {}
+    floor_base = int(baseline.baseline_history_id or 0)
+    raw_gaps = sc.get("pending_gaps") or []
+    gaps: list[dict[str, int]] = []
+    for g in raw_gaps:
+        if isinstance(g, dict):
+            low_id = max(floor_base, int(g.get("low_id") or 0))
+            high_id = int(g.get("high_id") or 0)
+            above = max(0, int(g.get("above_count") or 0))
+            if high_id > low_id:
+                gaps.append({"low_id": low_id, "high_id": high_id, "above_count": above})
+    seen_ids = [int(x) for x in (sc.get("seen_history_ids") or []) if int(x or 0) > floor_base]
+    latest_checked = max(
+        floor_base,
+        int(baseline.last_scanned_history_id or 0),
+        int(sc.get("latest_checked_id") or 0),
+    )
+    return {
+        "latest_checked_id": latest_checked,
+        "pending_gaps": gaps,
+        "seen_history_ids": seen_ids,
+        "last_total": int(sc.get("last_total") or 0),
+        "last_head_only": bool(sc.get("last_head_only", False)),
+    }
+
+
+def _save_scan_cursor(baseline: TransferRepairBaseline, cursor: dict[str, Any]) -> None:
+    """持久化断点续扫双游标（最新检查 ID + 较早记录回补区间与已见 ID 去重集）。"""
+    try:
+        cfg = json.loads(baseline.config_json or "{}")
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except Exception:
+        cfg = {}
+    floor_base = int(baseline.baseline_history_id or 0)
+    seen = sorted({int(x) for x in cursor.get("seen_history_ids", []) if int(x or 0) > floor_base})[-2000:]
+    gaps = [
+        {
+            "low_id": max(floor_base, int(g["low_id"])),
+            "high_id": int(g["high_id"]),
+            "above_count": max(0, int(g.get("above_count") or 0)),
+        }
+        for g in (cursor.get("pending_gaps") or [])
+        if int(g.get("high_id") or 0) > max(floor_base, int(g.get("low_id") or 0))
+    ]
+    latest_checked = max(floor_base, int(cursor.get("latest_checked_id") or 0))
+    cfg["scan_cursor"] = {
+        "latest_checked_id": latest_checked,
+        "backfill_active": bool(gaps),
+        "backfill_cursor_id": int(gaps[-1]["high_id"]) if gaps else floor_base,
+        "backfill_floor_id": int(gaps[-1]["low_id"]) if gaps else floor_base,
+        "pending_gaps": gaps,
+        "seen_history_ids": seen,
+        "last_total": max(0, int(cursor.get("last_total") or 0)),
+        "last_head_only": bool(cursor.get("last_head_only", False)),
+    }
+    baseline.config_json = json.dumps(cfg, ensure_ascii=False)
 
 
 async def _load_active_rules(db: AsyncSession) -> list[dict[str, Any]]:
@@ -450,6 +538,14 @@ async def _diagnose_record_with_probe(
 
     storage_healthy = bool(src_probe["healthy"] and dest_probe["healthy"])
     storage_error = src_probe["error"] or dest_probe["error"]
+    failed_storage = ""
+    failed_dir = ""
+    if not src_probe["healthy"]:
+        failed_storage = str(src_probe.get("storage") or src_storage or "local")
+        failed_dir = str(src_probe.get("checked_dir") or posixpath.dirname(src_path) or "/")
+    elif not dest_probe["healthy"]:
+        failed_storage = str(dest_probe.get("storage") or dest_storage or "local")
+        failed_dir = str(dest_probe.get("checked_dir") or posixpath.dirname(dest_path) or "/")
 
     # 3. 源不存在或目标待查时，查一次有边界的后续成功历史（R14）
     subsequent_success: dict[str, Any] = {}
@@ -481,6 +577,8 @@ async def _diagnose_record_with_probe(
         dest_dir_sample=posixpath.dirname(dest_path) if dest_path else None,
         subsequent_success=subsequent_success,
         companion_subtitles=subs,
+        failed_storage=failed_storage,
+        failed_dir=failed_dir,
     )
     return diag, src_probe
 
@@ -571,34 +669,78 @@ async def scan_new_failures(
     active_rules = await _load_active_rules(db)
     probe_cache = _StorageProbeCache(mp_client)
 
-    new_failures: list[dict[str, Any]] = []
-    seen_rec_ids: set[int] = set()
+    max_pages = max(1, int(max_pages or 5))
+    page_size = max(1, int(page_size or 50))
+    floor_base = int(baseline.baseline_history_id or 0)
+
+    cursor = _load_scan_cursor(baseline)
+    prev_latest_id = max(floor_base, int(cursor["latest_checked_id"] or 0))
+    pending_gaps: list[dict[str, int]] = list(cursor["pending_gaps"])
+    prev_last_total = int(cursor.get("last_total") or 0)
+
+    # 构建跨重启历史 ID 去重集（合并 config_json 游标记录 + 数据库已建项关联的所有历史 ID）
+    known_seen_ids: set[int] = set(cursor["seen_history_ids"])
+    existing_id_rows = (await db.execute(select(TransferRepairItem.mp_history_ids_json))).scalars().all()
+    for raw_json in existing_id_rows:
+        try:
+            for hid in json.loads(raw_json or "[]"):
+                if int(hid or 0) > floor_base:
+                    known_seen_ids.add(int(hid))
+        except Exception:
+            pass
+
+    head_new_failures: list[dict[str, Any]] = []
+    backfill_new_failures: list[dict[str, Any]] = []
+    fetched_pages: set[int] = set()
     scanned_total = 0
     scanned_pages = 0
-    truncated = False
-    highest_seen_id = baseline.last_scanned_history_id or baseline.baseline_history_id
-    first_page_max_id: int | None = None
+    highest_seen_id = prev_latest_id
+    cur_total = 0
 
-    for page in range(1, max_pages + 1):
+    # 预算分配：若存在未扫完的回补区间，同时兼顾顶部新失败与旧页回补
+    last_head_only = False
+    if not pending_gaps:
+        head_page_budget = max_pages
+    elif max_pages >= 2:
+        head_page_budget = max_pages - 1
+    else:
+        if cursor.get("last_head_only"):
+            head_page_budget = 0
+            last_head_only = False
+        else:
+            head_page_budget = 1
+            last_head_only = True
+
+    head_records_above_prev = 0
+    head_min_id_above_prev: int | None = None
+    head_reached_prev = (head_page_budget == 0)
+
+    # ── 阶段 A：扫描顶部新到达失败记录（最新检查到哪条） ──
+    for page in range(1, head_page_budget + 1):
         try:
             data = await mp_client.get_transfer_history_paginated(status=False, page=page, count=page_size)
         except Exception as exc:
             log.error("扫描 MP 失败历史异常 (page %d): %s", page, exc)
             return {"status": "error", "message": f"读取 MoviePilot 失败历史失败: {exc}"}
 
+        fetched_pages.add(page)
+        if page == 1:
+            cur_total = int(data.get("total") or 0)
+
         records = data.get("list", [])
         if not records:
+            head_reached_prev = True
+            pending_gaps.clear()
             break
 
         scanned_pages += 1
         scanned_total += len(records)
-        reached_baseline = False
 
         if page == 1:
             page1_ids = [int(r.get("id") or 0) for r in records if isinstance(r, dict)]
             first_page_max_id = max(page1_ids) if page1_ids else 0
-            # R32: 若 MP 当前最大失败 ID 远小于已记录基线 ID，判定 MP 重建库或换实例，暂停接管
-            if first_page_max_id > 0 and baseline.baseline_history_id > 0 and first_page_max_id < baseline.baseline_history_id:
+            # R32: 若 MP 当前最大失败 ID 小于已记录基线 ID，判定 MP 重建库或换实例，暂停接管
+            if first_page_max_id > 0 and floor_base > 0 and first_page_max_id < floor_base:
                 baseline.baseline_status = "reset_required"
                 await db.commit()
                 return {
@@ -606,44 +748,155 @@ async def scan_new_failures(
                     "baseline_status": "reset_required",
                     "message": (
                         f"检测到 MoviePilot 当前最新历史 ID (#{first_page_max_id}) 小于已存基线 "
-                        f"(#{baseline.baseline_history_id})，疑似更换实例或重建库；已暂停导入，请重新确认基线。"
+                        f"(#{floor_base})，疑似更换实例或重建库；已暂停导入，请重新确认基线。"
                     ),
                     "new_failures_found": 0,
                     "new_items_created": 0,
                 }
 
+        reached_floor_on_page = False
         for rec in records:
             if not isinstance(rec, dict):
                 continue
             rec_id = int(rec.get("id") or 0)
-            if rec_id <= 0 or rec_id in seen_rec_ids:
+            if rec_id <= 0:
                 continue
-            seen_rec_ids.add(rec_id)
             if rec_id > highest_seen_id:
                 highest_seen_id = rec_id
 
             # R29/R30: 严格隔离基线及之前的旧历史
-            if rec_id <= baseline.baseline_history_id:
-                reached_baseline = True
+            if rec_id <= floor_base:
+                head_reached_prev = True
+                reached_floor_on_page = True
                 continue
 
-            new_failures.append(rec)
+            if rec_id > prev_latest_id:
+                head_records_above_prev += 1
+                if head_min_id_above_prev is None or rec_id < head_min_id_above_prev:
+                    head_min_id_above_prev = rec_id
+                if rec_id not in known_seen_ids:
+                    known_seen_ids.add(rec_id)
+                    head_new_failures.append(rec)
+            else:
+                head_reached_prev = True
+                if rec_id not in known_seen_ids:
+                    known_seen_ids.add(rec_id)
+                    backfill_new_failures.append(rec)
 
-        if reached_baseline or len(records) < page_size:
+        if reached_floor_on_page:
+            pending_gaps.clear()
             break
-        if page == max_pages:
-            truncated = True
+        if len(records) < page_size:
+            head_reached_prev = True
+            pending_gaps.clear()
+            break
+        if head_reached_prev:
+            break
 
+    # 根据阶段 A 发现的新增偏移更新既有回补区间，并在顶部未触达上次高水位时压入新回补缺口
+    if head_page_budget > 0:
+        if cur_total > 0 and prev_last_total > 0:
+            net_shift = cur_total - prev_last_total
+            shift = min(head_records_above_prev, net_shift) if head_reached_prev else net_shift
+        else:
+            shift = head_records_above_prev
+
+        for g in pending_gaps:
+            g["above_count"] = max(0, int(g.get("above_count") or 0) + shift)
+
+        if not head_reached_prev and head_min_id_above_prev is not None and head_min_id_above_prev > prev_latest_id:
+            pending_gaps.insert(
+                0,
+                {
+                    "low_id": prev_latest_id,
+                    "high_id": head_min_id_above_prev,
+                    "above_count": head_records_above_prev,
+                },
+            )
+
+    # ── 阶段 B：从上次中断位置继续回补未扫完的较早失败页 ──
+    while scanned_pages < max_pages and pending_gaps:
+        use_oldest = bool(cur_total > 0 and prev_last_total > 0)
+        gap = pending_gaps[-1] if use_oldest else pending_gaps[0]
+        target_page = (max(0, int(gap.get("above_count") or 0)) // page_size) + 1
+        if cur_total > 0:
+            max_valid_page = max(1, ((cur_total - 1) // page_size) + 1)
+            target_page = min(target_page, max_valid_page)
+        if target_page in fetched_pages:
+            target_page += 1
+
+        try:
+            data = await mp_client.get_transfer_history_paginated(status=False, page=target_page, count=page_size)
+        except Exception as exc:
+            log.error("回补扫描 MP 失败历史异常 (page %d): %s", target_page, exc)
+            break
+
+        fetched_pages.add(target_page)
+        if cur_total == 0 and int(data.get("total") or 0) > 0:
+            cur_total = int(data.get("total") or 0)
+
+        records = data.get("list", [])
+        if not records:
+            pending_gaps.remove(gap)
+            break
+
+        scanned_pages += 1
+        scanned_total += len(records)
+
+        page_valid_ids: list[int] = []
+        reached_gap_floor = False
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            rec_id = int(rec.get("id") or 0)
+            if rec_id <= 0:
+                continue
+            page_valid_ids.append(rec_id)
+            if rec_id > highest_seen_id:
+                highest_seen_id = rec_id
+            if rec_id <= floor_base:
+                reached_gap_floor = True
+                continue
+            if rec_id <= int(gap["low_id"]):
+                reached_gap_floor = True
+            if rec_id not in known_seen_ids:
+                known_seen_ids.add(rec_id)
+                if rec_id > prev_latest_id:
+                    head_new_failures.append(rec)
+                else:
+                    backfill_new_failures.append(rec)
+
+        if not page_valid_ids:
+            pending_gaps.remove(gap)
+            break
+
+        p_min = min(page_valid_ids)
+        if p_min >= int(gap["high_id"]):
+            # 页码因新增记录下移尚未越过 high_id，推进游标继续向下翻页
+            if len(records) < page_size:
+                pending_gaps.remove(gap)
+            else:
+                gap["above_count"] = target_page * page_size
+        else:
+            if reached_gap_floor or p_min <= int(gap["low_id"]) or len(records) < page_size:
+                pending_gaps.remove(gap)
+            else:
+                gap["high_id"] = p_min
+                gap["above_count"] = (target_page - 1) * page_size + len(records)
+
+    all_discovered_failures = head_new_failures + backfill_new_failures
     # 按源文件归并并执行真实存储核查与诊断（按时间顺序从旧到新处理，确保最新错误覆盖旧错误）
-    new_failures.sort(key=lambda r: int(r.get("id") or 0))
+    all_discovered_failures.sort(key=lambda r: int(r.get("id") or 0))
 
     created_count = 0
     updated_count = 0
     pending_new = 0
     resolved_verified = 0
     skipped_missing = 0
+    recovered_env_count = 0
+    touched_source_paths: set[str] = set()
 
-    for rec in new_failures:
+    for rec in all_discovered_failures:
         rec_id = int(rec.get("id") or 0)
         src_path = normalize_file_path(
             rec.get("src")
@@ -655,6 +908,7 @@ async def scan_new_failures(
         )
         if not src_path:
             continue
+        touched_source_paths.add(src_path)
 
         item_res = await db.execute(
             select(TransferRepairItem).where(TransferRepairItem.source_path == src_path)
@@ -704,21 +958,92 @@ async def scan_new_failures(
             elif diag["status"] == "skipped":
                 skipped_missing += 1
 
+    # ── 阶段 C：对此前因存储格式异常/超时处于待核实 (waiting_environment) 的条目自动重读恢复 ──
+    now_dt = _utc_now()
+    env_rows = (
+        await db.execute(
+            select(TransferRepairItem)
+            .where(
+                TransferRepairItem.status == "waiting_environment",
+                TransferRepairItem.is_protected == False,  # noqa: E712
+                (TransferRepairItem.next_retry_at == None) | (TransferRepairItem.next_retry_at <= now_dt),  # noqa: E711
+            )
+            .order_by(TransferRepairItem.updated_at.asc())
+            .limit(20)
+        )
+    ).scalars().all()
+
+    for env_item in env_rows:
+        if env_item.source_path in touched_source_paths:
+            continue
+        env_rec = {
+            "id": env_item.latest_history_id,
+            "src": env_item.source_path,
+            "dest": env_item.target_path,
+            "src_storage": env_item.src_storage or env_item.storage or "local",
+            "dest_storage": env_item.dest_storage or env_item.target_storage or "",
+            "src_fileitem": json.loads(env_item.src_fileitem_json or "{}") or None,
+            "dest_fileitem": json.loads(env_item.dest_fileitem_json or "{}") or None,
+            "title": env_item.mp_title or env_item.title,
+            "type": "电影" if env_item.media_type == "movie" else "电视剧",
+            "tmdbid": env_item.tmdb_id,
+            "seasons": env_item.mp_seasons,
+            "episodes": env_item.mp_episodes,
+            "mode": env_item.mp_mode,
+            "date": env_item.mp_date,
+            "errmsg": env_item.raw_error,
+        }
+        diag, src_probe = await _diagnose_record_with_probe(env_rec, probe_cache, active_rules)
+        prev_st = env_item.status
+        _apply_diag_to_item(env_item, diag, src_probe)
+        if diag["status"] != prev_st:
+            recovered_env_count += 1
+            updated_count += 1
+
+    backfill_active = bool(pending_gaps)
+    backfill_cursor_id = int(pending_gaps[-1]["high_id"]) if pending_gaps else floor_base
+    backfill_floor_id = int(pending_gaps[-1]["low_id"]) if pending_gaps else floor_base
+    backfill_status_text = (
+        f"历史回补进行中（最新检查至 #{highest_seen_id}，较早记录回补至 #{backfill_cursor_id}，待回补至基线 #{backfill_floor_id}）"
+        if backfill_active
+        else f"历史回补已完成（最新检查至 #{highest_seen_id}）"
+    )
+
+    _save_scan_cursor(
+        baseline,
+        {
+            "latest_checked_id": highest_seen_id,
+            "pending_gaps": pending_gaps,
+            "seen_history_ids": list(known_seen_ids),
+            "last_total": cur_total or prev_last_total,
+            "last_head_only": last_head_only,
+        },
+    )
+
     scan_summary = {
         "scanned_at": _utc_now().isoformat(),
         "scanned_pages": scanned_pages,
         "scanned_records": scanned_total,
-        "truncated": truncated,
-        "new_failures_found": len(new_failures),
+        "truncated": backfill_active,
+        "new_failures_found": len(all_discovered_failures),
+        "new_head_failures_found": len(head_new_failures),
+        "backfill_failures_found": len(backfill_new_failures),
+        "latest_checked_id": highest_seen_id,
+        "backfill_active": backfill_active,
+        "backfill_cursor_id": backfill_cursor_id,
+        "backfill_floor_id": backfill_floor_id,
+        "pending_gaps_count": len(pending_gaps),
+        "backfill_status_text": backfill_status_text,
         "new_items_created": created_count,
         "pending_new": pending_new,
         "resolved_verified": resolved_verified,
         "skipped_source_missing": skipped_missing,
         "items_updated": updated_count,
+        "env_recovered": recovered_env_count,
     }
     baseline.last_scanned_history_id = highest_seen_id
     baseline.last_scanned_at = _utc_now()
-    baseline.last_scan_truncated = truncated
+    baseline.last_scan_truncated = backfill_active
     baseline.last_scan_summary_json = json.dumps(scan_summary, ensure_ascii=False)
     await db.commit()
 
@@ -794,8 +1119,21 @@ async def preview_repair_item(
     src_storage = item.src_storage or item.storage or "local"
     src_probe = await probe_cache.probe_file(src_storage, item.source_path)
     if not src_probe["healthy"]:
+        checked_dir = src_probe.get("checked_dir") or posixpath.dirname(normalize_file_path(item.source_path)) or "/"
+        ev = json.loads(item.evidence_json or "{}")
+        ev.setdefault("storage_probe", {}).update({
+            "storage_healthy": False,
+            "storage_error": src_probe["error"],
+            "checked_storage": src_storage,
+            "checked_dir": checked_dir,
+        })
+        item.evidence_json = json.dumps(ev, ensure_ascii=False)
         item.status = "waiting_environment"
-        item.main_block_reason = f"预览前存储探测失败: {src_probe['error']}"
+        item.skip_reason = None
+        item.main_block_reason = (
+            f"待核实：预览前存储 [{src_storage}] 目录 [{checked_dir}] 读取异常 ({src_probe['error']})，"
+            "保留修复项待恢复后重查"
+        )
         item.updated_at = _utc_now()
         await db.commit()
         return {"ok": False, "message": item.main_block_reason}
@@ -887,13 +1225,21 @@ async def verify_repair_item(
     db: AsyncSession,
     mp_client: MoviePilotClient,
     item_id: str,
+    *,
+    probe_cache: _StorageProbeCache | None = None,
 ) -> dict[str, Any]:
     """对已提交整理的项目执行真实落地核验（第 7.3 节：绝不以接口返回成功冒充落地成功）。"""
     item = await db.get(TransferRepairItem, item_id)
     if not item:
         return {"ok": False, "message": "修复项不存在"}
 
-    probe_cache = _StorageProbeCache(mp_client)
+    if item.status == "resolved":
+        return {"ok": True, "status": item.status, "message": item.main_block_reason,
+                "verification": json.loads(item.verification_json or "{}")}
+    if item.status not in ("submitted", "verifying"):
+        return {"ok": False, "status": item.status, "message": "仅已提交的整理任务可以核验落地"}
+
+    probe_cache = probe_cache or _StorageProbeCache(mp_client)
     evidence = json.loads(item.evidence_json or "{}")
     preview = json.loads(item.preview_json or "{}")
     plan = json.loads(item.plan_json or "{}")
@@ -903,7 +1249,7 @@ async def verify_repair_item(
         "submitted": True,
         "mp_history_matched": False,
         "target_landed": False,
-        "subtitles_verified": True,
+        "subtitles_verified": not bool(evidence.get("companion_subtitles")),
         "mediaserver_confirmed": False,
         "checked_at": _utc_now().isoformat(),
     }
@@ -941,13 +1287,22 @@ async def verify_repair_item(
         if dest_probe["exists"] and dest_probe["size"] > MIN_QUALIFIED_VIDEO_BYTES:
             stages["target_landed"] = True
             ver["landed_size"] = dest_probe["size"]
-            # 检查伴随字幕是否同步到位（R20）
-            expected_subs = evidence.get("companion_subtitles") or []
-            if expected_subs:
-                dest_subs = find_companion_subtitles(posixpath.basename(dest_path), dest_probe.get("siblings"))
-                if not dest_subs:
-                    stages["subtitles_verified"] = False
-                    ver["subtitle_warning"] = f"主视频已落地，但 {len(expected_subs)} 个伴随字幕尚未同步到位（独立待办，不重跑视频）"
+
+    expected_subs = evidence.get("companion_subtitles") or []
+    if stages["target_landed"] and expected_subs:
+        dest_probe = await probe_cache.probe_file(dest_storage, dest_path)
+        dest_name = posixpath.basename(dest_path)
+        dest_stem = posixpath.splitext(dest_name)[0]
+        source_stem = posixpath.splitext(posixpath.basename(normalize_file_path(item.source_path)))[0]
+        landed = {entry["name"][len(dest_stem):].casefold() for entry in
+                  find_companion_subtitles(dest_name, dest_probe.get("siblings"))}
+        missing = [entry["name"] for entry in expected_subs
+                   if entry["name"][len(source_stem):].casefold() not in landed]
+        stages["subtitles_verified"] = not missing
+        if missing:
+            ver["subtitle_warning"] = "主视频已落地，伴随字幕待核对：" + "、".join(missing)
+        else:
+            ver.pop("subtitle_warning", None)
 
     ver["stages"] = stages
     ver["dest_path"] = dest_path
@@ -955,6 +1310,7 @@ async def verify_repair_item(
 
     if stages["target_landed"]:
         item.target_path = dest_path or item.target_path
+        item.target_storage = dest_storage
         item.status = "resolved"
         item.resolution_code = "repaired"
         item.resolved_at = _utc_now()
@@ -967,7 +1323,10 @@ async def verify_repair_item(
         return {"ok": True, "status": "resolved", "message": item.main_block_reason, "verification": ver}
 
     # 目标尚未核实落地 -> 留在 verifying，超过 15 分钟标注“结果待确认”防止盲目重提（R19, R21）
-    elapsed = (_utc_now() - item.submitted_at).total_seconds() if item.submitted_at else 0
+    submitted = item.submitted_at
+    if submitted and submitted.tzinfo is None:
+        submitted = submitted.replace(tzinfo=timezone.utc)
+    elapsed = (_utc_now() - submitted).total_seconds() if submitted else 0
     item.status = "verifying"
     if elapsed > 900:
         item.main_block_reason = "已提交超过 15 分钟仍未核实目标落地（结果待确认），请人工核查或点立即核验，暂不重复提交"
@@ -983,6 +1342,8 @@ async def execute_repair_plans(
     mp_client: MoviePilotClient,
     item_ids: list[str],
     skip_preview: bool = False,
+    *,
+    automatic: bool = False,
 ) -> dict[str, Any]:
     """批量或单项执行已就绪的整理计划：加锁 → 防漂移 → 预览核对 → 落盘幂等键 → 提交 → 核验（第 7 节）。"""
     baseline = await get_or_create_baseline(db, mp_client)
@@ -990,14 +1351,13 @@ async def execute_repair_plans(
     items = res.scalars().all()
 
     results: list[dict[str, Any]] = []
-    probe_cache = _StorageProbeCache(mp_client)
 
     for item in items:
         if item.is_protected:
             results.append({"id": item.id, "ok": False, "reason": "条目已被保护，跳过执行"})
             continue
 
-        if item.status not in ("ready", "needs_confirmation"):
+        if item.status != "ready" and (automatic or item.status != "needs_confirmation"):
             results.append({"id": item.id, "ok": False, "reason": f"当前状态 [{item.status}] 不支持直接执行"})
             continue
 
@@ -1014,14 +1374,28 @@ async def execute_repair_plans(
             continue
 
         _ACTIVE_REPAIR_PATHS.add(norm_src)
+        probe_cache = _StorageProbeCache(mp_client)
         try:
             src_storage = item.src_storage or item.storage or "local"
 
             # 1. 提交前重查源文件防漂移（R18）
             src_probe = await probe_cache.probe_file(src_storage, norm_src)
             if not src_probe["healthy"]:
+                checked_dir = src_probe.get("checked_dir") or posixpath.dirname(norm_src) or "/"
+                ev = json.loads(item.evidence_json or "{}")
+                ev.setdefault("storage_probe", {}).update({
+                    "storage_healthy": False,
+                    "storage_error": src_probe["error"],
+                    "checked_storage": src_storage,
+                    "checked_dir": checked_dir,
+                })
+                item.evidence_json = json.dumps(ev, ensure_ascii=False)
                 item.status = "waiting_environment"
-                item.main_block_reason = f"提交前存储探测异常: {src_probe['error']}"
+                item.skip_reason = None
+                item.main_block_reason = (
+                    f"待核实：提交前存储 [{src_storage}] 目录 [{checked_dir}] 读取异常 ({src_probe['error']})，"
+                    "保留修复项待恢复后重查"
+                )
                 results.append({"id": item.id, "ok": False, "reason": item.main_block_reason})
                 continue
             if not src_probe["exists"]:
@@ -1131,12 +1505,13 @@ async def execute_repair_plans(
 
             # 5. 正式调用 MoviePilot 执行整理
             mp_res = await mp_client.manual_transfer_v2(exec_payload)
-            if not isinstance(mp_res, dict) or mp_res.get("success") is not True:
-                msg = (
-                    str(mp_res.get("message") or "MoviePilot 返回未明确成功状态")
-                    if isinstance(mp_res, dict)
-                    else f"MoviePilot 返回未知结构 ({type(mp_res).__name__})"
-                )
+            if not isinstance(mp_res, dict) or not isinstance(mp_res.get("success"), bool):
+                item.status = "verifying"
+                item.main_block_reason = "MoviePilot 未返回明确的提交回执，等待核验目标文件"
+                results.append({"id": item.id, "ok": False, "status": "verifying", "reason": item.main_block_reason})
+                continue
+            if mp_res["success"] is False:
+                msg = str(mp_res.get("message") or "MoviePilot 拒绝了整理请求")
                 item.retry_count += 1
                 if item.retry_count >= baseline.retry_budget:
                     item.status = "exhausted"
@@ -1203,13 +1578,15 @@ async def get_repair_summary(
     baseline = await get_or_create_baseline(db, mp_client)
 
     mp_queue_tasks: list[dict[str, Any]] = []
+    queue_status = "unconfigured"
     mp_version = baseline.mp_version or ""
     if mp_client:
         try:
             raw_q = await mp_client.get_transfer_queue()
             mp_queue_tasks = MoviePilotClient.flatten_transfer_queue(raw_q)
+            queue_status = "ready"
         except Exception:
-            pass
+            queue_status = "unavailable"
         if not mp_version and hasattr(mp_client, "get_system_version"):
             try:
                 mp_version = await mp_client.get_system_version()
@@ -1221,83 +1598,75 @@ async def get_repair_summary(
 
     today_start = _today_start_utc()
 
+    status = TransferRepairItem.status
+    code = TransferRepairItem.resolution_code
+    when = func.coalesce(TransferRepairItem.resolved_at, TransferRepairItem.updated_at)
     res = await db.execute(
-        select(
-            TransferRepairItem.status,
-            TransferRepairItem.resolution_code,
-            TransferRepairItem.resolved_at,
-            TransferRepairItem.updated_at,
+        select(status, code, func.count(), func.sum(case((when >= today_start, 1), else_=0)))
+        .group_by(status, code)
+    )
+    counts = dict.fromkeys((
+        "pending", "ready", "waiting_env", "needs_confirmation", "conflict", "executing",
+        "resolved_today", "resolved_total", "already_present_verified", "repaired_today",
+        "skipped", "protected", "exhausted",
+    ), 0)
+    for st, res_code, total, today in res:
+        if st in PENDING_STATUSES or st == "exhausted":
+            counts["pending"] += total
+        if st in ("ready", "needs_confirmation", "conflict", "skipped", "protected", "exhausted"):
+            counts[st] += total
+        elif st == "waiting_environment":
+            counts["waiting_env"] += total
+        elif st in ("submitted", "verifying"):
+            counts["executing"] += total
+        elif st == "resolved":
+            counts["resolved_total"] += total
+            counts["resolved_today"] += today
+            if res_code in ("already_present_verified", "superseded_by_success"):
+                counts["already_present_verified"] += today
+            elif res_code == "repaired":
+                counts["repaired_today"] += today
+
+    cursor = _load_scan_cursor(baseline)
+    pending_gaps = cursor["pending_gaps"]
+    floor_base = int(baseline.baseline_history_id or 0)
+    latest_checked_id = int(cursor["latest_checked_id"] or floor_base)
+    backfill_active = bool(pending_gaps) or bool(baseline.last_scan_truncated)
+    backfill_cursor_id = int(pending_gaps[-1]["high_id"]) if pending_gaps else floor_base
+    backfill_floor_id = int(pending_gaps[-1]["low_id"]) if pending_gaps else floor_base
+    last_scan_summary = json.loads(baseline.last_scan_summary_json or "{}")
+    backfill_status_text = (
+        f"历史回补进行中（最新检查至 #{latest_checked_id}，较早记录回补至 #{backfill_cursor_id}，待回补至基线 #{backfill_floor_id}）"
+        if backfill_active
+        else (
+            f"历史回补已完成（最新检查至 #{latest_checked_id}）"
+            if baseline.last_scanned_at
+            else "尚未执行扫描"
         )
     )
-    rows = res.all()
-
-    counts: dict[str, int] = {
-        "pending": 0,
-        "ready": 0,
-        "waiting_env": 0,
-        "needs_confirmation": 0,
-        "conflict": 0,
-        "executing": 0,
-        "resolved_today": 0,
-        "resolved_total": 0,
-        "already_present_verified": 0,
-        "repaired_today": 0,
-        "skipped": 0,
-        "protected": 0,
-        "exhausted": 0,
-    }
-
-    for st, res_code, resolved_at, updated_at in rows:
-        if st in PENDING_STATUSES:
-            counts["pending"] += 1
-        if st == "ready":
-            counts["ready"] += 1
-        elif st == "waiting_environment":
-            counts["waiting_env"] += 1
-        elif st == "needs_confirmation":
-            counts["needs_confirmation"] += 1
-        elif st == "conflict":
-            counts["conflict"] += 1
-        elif st in ("submitted", "verifying"):
-            counts["executing"] += 1
-        elif st == "resolved":
-            counts["resolved_total"] += 1
-            ts = resolved_at or updated_at
-            if ts is not None:
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-                is_today = ts >= today_start
-            else:
-                is_today = False
-            if is_today:
-                counts["resolved_today"] += 1
-                if res_code in ("already_present_verified", "superseded_by_success"):
-                    counts["already_present_verified"] += 1
-                elif res_code == "repaired":
-                    counts["repaired_today"] += 1
-        elif st == "skipped":
-            counts["skipped"] += 1
-        elif st == "protected":
-            counts["protected"] += 1
-        elif st == "exhausted":
-            counts["exhausted"] += 1
 
     return {
         "baseline_status": baseline.baseline_status,
         "baseline_history_id": baseline.baseline_history_id,
         "baseline_date": baseline.baseline_date,
+        "last_scanned_history_id": latest_checked_id,
+        "backfill_active": backfill_active,
+        "backfill_cursor_id": backfill_cursor_id,
+        "backfill_floor_id": backfill_floor_id,
+        "backfill_status_text": backfill_status_text,
         "mp_version": mp_version,
         "takeover_at": baseline.takeover_at.isoformat() if baseline.takeover_at else None,
         "last_scanned_at": baseline.last_scanned_at.isoformat() if baseline.last_scanned_at else None,
-        "last_scan_truncated": bool(baseline.last_scan_truncated),
-        "last_scan_summary": json.loads(baseline.last_scan_summary_json or "{}"),
+        "last_scan_truncated": backfill_active,
+        "last_scan_summary": last_scan_summary,
         "is_enabled": baseline.is_enabled,
         "auto_repair_enabled": baseline.auto_repair_enabled,
         "max_concurrency": baseline.max_concurrency,
         "batch_quota": baseline.batch_quota,
         "retry_budget": baseline.retry_budget,
         "scan_interval_minutes": baseline.scan_interval_minutes,
-        "mp_queue_count": len(mp_queue_tasks),
+        "mp_queue_status": queue_status,
+        "mp_queue_count": len(mp_queue_tasks) if queue_status == "ready" else None,
         "mp_queue_tasks": mp_queue_tasks[:20],
         "counts": counts,
     }
@@ -1535,10 +1904,14 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
 
     # 1. 恢复并核验所有 submitted / verifying 项（R19）
     ver_res = await db.execute(
-        select(TransferRepairItem.id).where(TransferRepairItem.status.in_(["submitted", "verifying"])).limit(20)
+        select(TransferRepairItem.id)
+        .where(TransferRepairItem.status.in_(["submitted", "verifying"]))
+        .order_by(TransferRepairItem.updated_at, TransferRepairItem.id)
+        .limit(20)
     )
+    probe_cache = _StorageProbeCache(mp_client)
     for (item_id,) in ver_res.all():
-        await verify_repair_item(db, mp_client, item_id)
+        await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
         tick_info["verified"] += 1
 
     # 2. 达到扫描周期则执行增量扫描
@@ -1558,7 +1931,7 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
         now = _utc_now()
         quota = max(1, min(int(baseline.batch_quota or 20), 20))
         ready_res = await db.execute(
-            select(TransferRepairItem.id)
+            select(TransferRepairItem)
             .where(
                 TransferRepairItem.is_protected == False,  # noqa: E712
                 (
@@ -1571,12 +1944,21 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
                     )
                 ),
             )
+            .order_by(TransferRepairItem.updated_at, TransferRepairItem.id)
             .limit(quota)
         )
-        ids = [row[0] for row in ready_res.all()]
+        ids = []
+        for item in ready_res.scalars().all():
+            if item.status == "waiting_environment":
+                item.next_retry_at = now + timedelta(minutes=_RETRY_BACKOFF_MINUTES[0])
+                await recheck_single_item(db, mp_client, item.id)
+            if item.status == "ready":
+                ids.append(item.id)
         if ids:
-            exec_res = await execute_repair_plans(db, mp_client, ids)
-            tick_info["auto_executed"] = len(exec_res.get("results", []))
+            exec_res = await execute_repair_plans(db, mp_client, ids, automatic=True)
+            tick_info["auto_executed"] = sum(
+                result.get("status") in ("verifying", "resolved") for result in exec_res["results"]
+            )
 
     return tick_info
 

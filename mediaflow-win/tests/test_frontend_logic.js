@@ -1397,7 +1397,7 @@ console.log("===================================================================
     await dbCtx.refreshDoubanHealthNow();
     assert(dbEls.doubanTestResultBox.innerHTML.includes('强制重探完成'), '强制重探完成后必须在弹窗顶部反馈区给出明确提示');
     assert(dbEls.doubanTestResultBox.innerHTML.includes('Cloudflare Workers 反代'), '强制重探提示必须写明当前接管通道');
-    assert(dbEls.doubanTestResultBox.innerHTML.includes('豆瓣查询正常可用'), '强制重探必须给出通俗易懂的中文总结结论');
+    assert(dbEls.doubanTestResultBox.innerHTML.includes('本次查询成功'), '强制重探必须给出通俗易懂的中文总结结论');
     assert.strictEqual(dbEls.doubanRefreshHealthBtn.disabled, false, '重探结束后按钮必须恢复可点击');
 
     dbCtx.fillDoubanTestQuery('少年泰坦出击 第九季');
@@ -1653,8 +1653,32 @@ console.log("===================================================================
     assert(recBarHtml.includes('已记录 <b>98</b> 个剧集目录'), '对账条必须显示已记录源目录总数');
     assert(recBarHtml.includes('归档已齐仅留刮削附件 −50 目录 (51 季)'), '对账条必须醒目标出存量仅留附件的源目录与季数');
     assert(recBarHtml.includes('同剧多源目录归并 −7 目录'), '对账条必须显示多目录归并折叠数');
-    assert(recBarHtml.includes('五模块合计 41 季待办（含待归并目录组内 8 季）'), '对账条必须展示五模块合计季数与待归并组内季数');
+    assert(recBarHtml.includes('五模块已分类 41 季（含待归并目录组内 8 季）'), '对账条必须展示五模块合计季数与待归并组内季数');
     assert(recBarHtml.includes('纳入待复核清理 (51 季)'), '存在存量纯附件残留目录时应提供一键纳入待复核清理按钮');
     console.log('✓ 源目录与五模块对账条及纯归并季数表达契约测试通过');
+
+    // 6. 验证初检不完整保留上次结果告警卡片与「重试此目录」操作按钮 (v2.6.2)
+    uxEls.taskInspectionIntegrityCard = mkNode();
+    vm.runInContext(extractFn('renderTaskInspectionIntegrityCard'), uxCtx);
+    uxCtx.renderTaskInspectionIntegrityCard({
+      id: 'task_partial_demo',
+      summary: {
+        inspection_integrity: {
+          complete: false,
+          root_read_failed: true,
+          banner_message: '本次初检未完成。1 个目录读取超时，已保留上次核实的 2 季。',
+          retained_season_count: 2,
+          retained_summary_labels: ['齐全可归档 1 季', '缺集待补 1 季'],
+          failed_directories: [
+            { path: '/src/tv', name: 'tv', error: 'CD2 gRPC deadline exceeded', error_kind: 'timeout', is_root: true, retained_season_count: 2 }
+          ],
+        }
+      }
+    });
+    const integHtml = uxEls.taskInspectionIntegrityCard.innerHTML;
+    assert(integHtml.includes('本次初检未完成。1 个目录读取超时，已保留上次核实的 2 季。'), '初检保护卡片必须展示明确保留季数文案');
+    assert(integHtml.includes('重试此目录'), '初检保护卡片必须提供「重试此目录」按钮');
+    assert(integHtml.includes('齐全可归档 1 季'), '初检保护卡片必须标明哪些分类统计数字沿用上次结果');
+    console.log('✓ v2.6.2 初检不完整结果保护卡片与重试按钮契约测试通过');
   }
 })().catch(error => {console.error(error); process.exitCode = 1;});

@@ -159,6 +159,11 @@ def _prune_old_audits() -> None:
             _audit_tasks.pop(aid, None)
 
 
+def _subscription_season(value: Any) -> int | None:
+    raw = str(value).strip()
+    return int(raw) if raw.isdecimal() and len(raw) < 8 else None
+
+
 def _resource_cache_keys_for_sub(
     *,
     sub_id: int | str | None,
@@ -172,7 +177,7 @@ def _resource_cache_keys_for_sub(
     tid = str(tmdb_id or "").strip()
     if tid and tid != "None":
         mt = (media_type or "tv").strip().lower()
-        sn = int(season or 0) if mt == "tv" else 0
+        sn = _subscription_season(season) if mt == "tv" else 0
         keys.append(f"tmdb:{mt}:{tid}:{sn}")
     return keys
 
@@ -194,9 +199,14 @@ def _sanitize_poisoned_resource_cache(cache_data: dict[str, Any]) -> bool:
     """自愈清理历史缺少 media_info 的脏 downloadable 缓存，避免 UI 误显示异片资源及触发 500。"""
     changed = False
     for k, v in list(cache_data.items()):
-        if isinstance(v, dict) and v.get("audit_status") == "downloadable" and not _has_valid_download_payloads(v):
+        if not isinstance(v, dict):
+            continue
+        status = v.get("audit_status")
+        reason = str(v.get("reason") or "")
+        legacy_error = status == "no_resource" and ("media_info 为空" in reason or reason.startswith("旧缓存缺少"))
+        if legacy_error or (status == "downloadable" and not _has_valid_download_payloads(v)):
             clean_v = dict(v)
-            clean_v["audit_status"] = "no_resource"
+            clean_v["audit_status"] = "unchecked"
             clean_v["selected_torrents"] = []
             clean_v["_selected_payloads"] = []
             clean_v["plan_summary"] = ""
@@ -318,12 +328,27 @@ def _lookup_item_in_resource_cache(
     tmdb_id: int | str | None,
     season: int | None,
 ) -> dict[str, Any] | None:
-    for k in _resource_cache_keys_for_sub(
+    expected = _resource_cache_keys_for_sub(
         sub_id=sub_id, media_type=media_type, tmdb_id=tmdb_id, season=season
-    ):
-        hit = cache_data.get(k)
-        if isinstance(hit, dict):
-            return hit
+    )
+    for key in expected:
+        hit = cache_data.get(key)
+        if not isinstance(hit, dict) or (media_type and hit.get("media_type") != media_type):
+            continue
+        identity = _resource_cache_keys_for_sub(
+            sub_id=hit.get("id"), media_type=hit.get("media_type"),
+            tmdb_id=hit.get("tmdb_id"), season=hit.get("season"),
+        )
+        if media_type == "tv" and not _subscription_season(season) and hit.get("audit_status") in ("no_resource", "downloadable"):
+            continue
+        if not all(part in identity for part in expected):
+            continue
+        if media_type and not tmdb_id and hit.get("tmdb_id"):
+            continue
+        if hit.get("audit_status") in ("no_resource", "downloadable") and not _is_downloadable_cache_fresh(hit):
+            return {**hit, "audit_status": "unchecked", "selected_torrents": [], "_selected_payloads": [],
+                    "plan_summary": "", "reason": "资源核验已过期，请重新查询所选站点"}
+        return hit
     return None
 
 
@@ -413,7 +438,7 @@ def _recalculate_snapshot_stats(items: list[dict[str, Any]]) -> tuple[dict[str, 
             1
             for x in tv_items
             if x.get("clean_rule") == "stalled"
-            and x.get("resource_status") in ("no_resource", "skipped", "error")
+            and x.get("resource_status") == "no_resource"
         ),
         "partial_stalled_checked": sum(
             1
@@ -447,7 +472,7 @@ def _recalculate_snapshot_stats(items: list[dict[str, Any]]) -> tuple[dict[str, 
             1
             for x in mov_items
             if x.get("clean_rule") in ("zombie", "douban_stale")
-            and x.get("resource_status") in ("no_resource", "skipped", "error")
+            and x.get("resource_status") == "no_resource"
         ),
         "old_zombie_checked": sum(
             1
@@ -580,7 +605,6 @@ async def get_cached_or_empty_subscriptions_payload(
 ) -> dict[str, Any]:
     """仅读取本地持久化快照（进入订阅清理页面时调用，绝不触发外部请求）。"""
     snap = await load_unified_snapshot(db)
-    res_cache = await load_resource_audit_cache(db)
     if not snap:
         empty_stats = {
             "total": 0,
@@ -621,7 +645,8 @@ async def get_cached_or_empty_subscriptions_payload(
         }
 
     # 将最新的站点资源缓存实时叠加到快照条目上
-    all_items = list(snap.get("subscriptions") or [])
+    res_cache = await load_resource_audit_cache(db)
+    all_items = [dict(item) for item in snap.get("subscriptions") or []]
     for item in all_items:
         cached_res = _lookup_item_in_resource_cache(
             res_cache,
@@ -630,13 +655,13 @@ async def get_cached_or_empty_subscriptions_payload(
             tmdb_id=item.get("tmdb_id"),
             season=item.get("season"),
         )
-        if cached_res:
-            item["resource_status"] = cached_res.get("audit_status") or "unchecked"
-            item["resource_plan_summary"] = cached_res.get("plan_summary") or cached_res.get("reason") or ""
-            item["resource_reason"] = cached_res.get("reason") or ""
-            item["resource_torrents"] = cached_res.get("selected_torrents") or []
-            item["resource_missing_episodes"] = cached_res.get("missing_episodes") or []
-            item["resource_checked_at"] = cached_res.get("checked_at")
+        cached_res = cached_res or {}
+        item["resource_status"] = cached_res.get("audit_status") or "unchecked"
+        item["resource_plan_summary"] = cached_res.get("plan_summary") or cached_res.get("reason") or ""
+        item["resource_reason"] = cached_res.get("reason") or ""
+        item["resource_torrents"] = cached_res.get("selected_torrents") or []
+        item["resource_missing_episodes"] = cached_res.get("missing_episodes") or []
+        item["resource_checked_at"] = cached_res.get("checked_at")
 
     overall, tv_stats, movie_stats = _recalculate_snapshot_stats(all_items)
     filtered_items = (
@@ -814,7 +839,7 @@ def _is_tv_season_in_active_downloads(
     active_downloads: list[dict[str, Any]],
     tmdb_id: str,
     title: str,
-    season: int,
+    season: int | None,
 ) -> bool:
     """检查指定剧集与季号是否已在 MoviePilot 活跃下载队列中（忽略已完成/纯做种任务）。"""
     title_cf = (title or "").strip().casefold()
@@ -864,7 +889,7 @@ def _is_tv_season_in_active_downloads(
 
 
 def _sanitize_audit_item_for_response(item: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in item.items() if k != "_selected_payloads"}
+    return {k: v for k, v in item.items() if not k.startswith("_")}
 
 
 async def _audit_single_subscription_item(
@@ -873,7 +898,7 @@ async def _audit_single_subscription_item(
     mp: MoviePilotClient,
     tmdb: TMDBClient,
     category_plans: dict[str, dict[str, Any]],
-    active_downloads: list[dict[str, Any]],
+    active_downloads: list[dict[str, Any]] | None,
     sem: asyncio.Semaphore,
     is_aborted_fn,
     min_seeders: int,
@@ -894,7 +919,7 @@ async def _audit_single_subscription_item(
     tid_num = int(tid_str) if tid_str.isdigit() else 0
     poster = str(sub.get("backdrop") or sub.get("poster") or "")
     is_movie = diag.media_type == "movie"
-    season = int(diag.season or 1) if not is_movie else None
+    season = _subscription_season(diag.season) if not is_movie else None
 
     base_item: dict[str, Any] = {
         "id": sid,
@@ -928,17 +953,21 @@ async def _audit_single_subscription_item(
         base_item["reason"] = "缺少有效 TMDB ID，无法精准匹配站点资源"
         return base_item
 
+    if not is_movie and not season:
+        base_item.update(audit_status="skipped", reason="特别篇或季号待核实，请核对季号与缺集清单")
+        return base_item
+    if active_downloads is None:
+        base_item.update(audit_status="error", reason="活跃下载队列读取失败，请恢复连接后重新查询")
+        return base_item
     cat = "anime" if _is_anime_subscription(sub) else "non_anime"
-    plan = category_plans.get(cat) or category_plans.get("non_anime") or {}
+    plan = category_plans.get(cat) or {}
     if not plan.get("ready"):
-        sites_param = None
-        allowed_site_ids = None
-        site_priority_map = {}
-    else:
-        sites_param = plan.get("sites_param")
-        ordered_ids = plan.get("active_ordered_ids") or []
-        allowed_site_ids = set(ordered_ids) if ordered_ids else None
-        site_priority_map = plan.get("site_priority_map") or {}
+        base_item.update(audit_status="skipped", reason=plan.get("reason") or "补缺站点尚未就绪，请核对站点设置")
+        return base_item
+    sites_param = plan.get("sites_param")
+    ordered_ids = plan.get("active_ordered_ids") or []
+    allowed_site_ids = set(ordered_ids) if ordered_ids else None
+    site_priority_map = plan.get("site_priority_map") or {}
 
     search_kwargs: dict[str, Any] = {"sites": sites_param} if sites_param else {}
 
@@ -984,7 +1013,7 @@ async def _audit_single_subscription_item(
                 if not best:
                     base_item["audit_status"] = "no_resource"
                     if not raw:
-                        base_item["reason"] = "已检索配置的补缺站点，全网未命中任何电影种子"
+                        base_item["reason"] = "本轮查询的站点未找到该电影的种子"
                     else:
                         base_item["reason"] = (
                             f"检索到 {len(raw)} 个原始结果，但无合格资源（最高做种 {max_s}，原因：{' / '.join(rej) or '不满足条件'}）"
@@ -1002,7 +1031,7 @@ async def _audit_single_subscription_item(
                     prefer_complete=True,
                 )
                 if not is_valid_download_payload(m_info, t_info):
-                    base_item["audit_status"] = "no_resource"
+                    base_item["audit_status"] = "error"
                     base_item["reason"] = "命中候选种子，但未能获取有效的 MoviePilot 媒体识别信息 (media_info 为空)"
                     return base_item
 
@@ -1134,7 +1163,7 @@ async def _audit_single_subscription_item(
                 if not selected_evals:
                     base_item["audit_status"] = "no_resource"
                     if not raw:
-                        base_item["reason"] = f"缺 {len(missing_eps)} 集，全网补缺站点未搜到 S{sn:02d} 种子"
+                        base_item["reason"] = f"缺 {len(missing_eps)} 集，本轮查询的站点未找到 S{sn:02d} 种子"
                     else:
                         top_rej = " / ".join(list(dict.fromkeys(rej))[:3]) or "未覆盖缺集或做种不足"
                         base_item["reason"] = (
@@ -1156,10 +1185,18 @@ async def _audit_single_subscription_item(
                     if not is_valid_download_payload(m_ev, t_ev):
                         tv_payloads = []
                         break
-                    tv_payloads.append({"media_info": m_ev, "torrent_info": t_ev})
+                    tv_payloads.append({
+                        "media_info": m_ev,
+                        "torrent_info": t_ev,
+                        "covered_episodes": sorted({int(ep) for ep in (ev.covered_missing or []) if int(ep) > 0}),
+                        "torrent_episodes": sorted({int(ep) for ep in (getattr(ev, "covered_all", None) or ev.covered_missing or []) if int(ep) > 0}),
+                        "is_season_pack": bool(ev.is_season_pack),
+                        "site_name": str(ev.site_name or ""),
+                        "title": str(t_ev.get("title") or name),
+                    })
 
                 if not tv_payloads:
-                    base_item["audit_status"] = "no_resource"
+                    base_item["audit_status"] = "error"
                     base_item["reason"] = "命中候选剧集种子，但未能获取有效的 MoviePilot 媒体识别信息 (media_info 为空)"
                     return base_item
 
@@ -1297,7 +1334,9 @@ async def _run_unified_query_worker(
                     if (raw_tot is None or int(raw_tot) in (0, 99)) and not s.get("tmdb_season_episodes"):
                         tid_raw = str(s.get("tmdbid") or s.get("tmdb_id") or "").strip()
                         if tid_raw.isdigit():
-                            sn_val = int(s.get("season") or 1)
+                            sn_val = _subscription_season(s.get("season"))
+                            if not sn_val:
+                                continue
                             pair = (int(tid_raw), sn_val)
                             if pair not in seen_fix_pairs:
                                 seen_fix_pairs.add(pair)
@@ -1471,7 +1510,7 @@ async def _run_unified_query_worker(
                     category_plans[cat] = {"ready": False, "reason": f"站点规则解析失败: {exc}"}
             await db.commit()
 
-        active_downloads: list[dict[str, Any]] = []
+        active_downloads: list[dict[str, Any]] | None = None
         try:
             fetched = await mp.get_active_downloads()
             if isinstance(fetched, list):
@@ -1497,18 +1536,20 @@ async def _run_unified_query_worker(
                     tmdb_id=tid,
                     season=diag.season,
                 )
-            if cached_hit and cached_hit.get("audit_status") in (
-                "downloadable",
-                "no_resource",
-                "already_queued",
-                "skipped",
-            ):
-                # downloadable 含站点下载直链（部分 PT 站带短时效签名），超 TTL 或缺少有效 media_info 时强制重新搜种刷新
-                if cached_hit.get("audit_status") == "downloadable":
-                    if _is_downloadable_cache_fresh(cached_hit) and _has_valid_download_payloads(cached_hit):
-                        return cached_hit, False
-                elif not str(cached_hit.get("reason") or "").startswith("旧缓存缺少"):
-                    return cached_hit, False
+            plan = category_plans.get("anime" if _is_anime_subscription(sub) else "non_anime") or {}
+            policy = [plan.get("active_ordered_ids") or [], plan.get("sites_param"), min_seeders,
+                      tier_ratio, min_slack, min_resolution, require_chinese, diag.total_episodes,
+                      diag.completed_episodes, sorted(map(str, diag.cd2_episode_numbers or [])), diag.cd2_verified]
+            if active_downloads is None:
+                queued = True
+            elif diag.media_type == "movie":
+                queued = _is_movie_in_active_downloads(active_downloads, str(tid), diag.name)
+            else:
+                queued = _is_tv_season_in_active_downloads(active_downloads, str(tid), diag.name, _subscription_season(diag.season))
+            if (cached_hit and plan.get("ready") and not queued and cached_hit.get("_search_policy") == policy
+                    and cached_hit.get("audit_status") == "downloadable"
+                    and _has_valid_download_payloads(cached_hit)):
+                return cached_hit, False
 
             res_item = await _audit_single_subscription_item(
                 sub,
@@ -1524,6 +1565,8 @@ async def _run_unified_query_worker(
                 min_resolution=min_resolution,
                 require_chinese=require_chinese,
             )
+            if res_item:
+                res_item["_search_policy"] = policy
             return (res_item or None), True
 
         BATCH_SIZE = 3
@@ -1548,7 +1591,7 @@ async def _run_unified_query_worker(
                 st = res_item.get("audit_status")
                 if st == "downloadable":
                     dl_cnt += 1
-                elif st in ("no_resource", "skipped", "error"):
+                elif st == "no_resource":
                     no_cnt += 1
 
             if processed > 0:
@@ -1564,8 +1607,8 @@ async def _run_unified_query_worker(
                     ),
                 })
 
-            # 每完成 2 批网络搜寻或到达末尾时落盘并递增 snapshot_version
-            if (batch_network and (processed % 6 == 0 or start_idx + BATCH_SIZE >= total_targets)) or processed == total_targets:
+            # 中间结果每两批发布一次，末批由收尾统一持久化。
+            if batch_network and processed % 6 == 0 and start_idx + BATCH_SIZE < total_targets:
                 async with db_session_factory() as db:
                     await save_resource_audit_cache(db, res_cache)
                     await assemble_subscriptions_payload(
@@ -1669,7 +1712,7 @@ def get_batch_audit_status(audit_id: str) -> dict[str, Any] | None:
         return None
     items = [_sanitize_audit_item_for_response(x) for x in job.get("items", [])]
     downloadable = [x for x in items if x.get("audit_status") == "downloadable"]
-    no_resource = [x for x in items if x.get("audit_status") in ("no_resource", "skipped", "error")]
+    no_resource = [x for x in items if x.get("audit_status") == "no_resource"]
     already_queued = [x for x in items if x.get("audit_status") == "already_queued"]
     return {
         "audit_id": job["audit_id"],
@@ -1685,6 +1728,7 @@ def get_batch_audit_status(audit_id: str) -> dict[str, Any] | None:
         "already_queued_count": len(already_queued),
         "downloadable_items": downloadable,
         "no_resource_items": no_resource,
+        "unverified_items": [x for x in items if x.get("audit_status") in ("skipped", "error", "unchecked", "unverified")],
         "already_queued_items": already_queued,
         "created_at": job["created_at"],
     }
@@ -1729,13 +1773,13 @@ async def _run_batch_audit_worker(
                     category_plans[cat] = {"ready": False, "reason": f"站点规则解析失败: {exc}"}
             await db.commit()
 
-        active_downloads: list[dict[str, Any]] = []
+        active_downloads: list[dict[str, Any]] | None = None
         try:
             fetched = await mp.get_active_downloads()
             if isinstance(fetched, list):
                 active_downloads = fetched
         except Exception as q_err:
-            log.warning("批量梳理获取 MP 下载队列失败（降级继续）: %s", q_err)
+            log.warning("批量梳理获取 MP 下载队列失败（条目待核实）: %s", q_err)
 
         for idx, sub in enumerate(target_subs):
             if job["aborted"]:
@@ -1765,11 +1809,11 @@ async def _run_batch_audit_worker(
             await save_resource_audit_cache(db, res_cache)
 
         dl_cnt = sum(1 for x in job["items"] if x.get("audit_status") == "downloadable")
-        no_cnt = sum(1 for x in job["items"] if x.get("audit_status") in ("no_resource", "skipped", "error"))
+        no_cnt = sum(1 for x in job["items"] if x.get("audit_status") == "no_resource")
         job["status"] = "aborted" if job["aborted"] else "completed"
         job["message"] = (
             f"梳理{'已中止' if job['aborted'] else '完成'}：共检查 {job['processed']}/{job['total']} 项，"
-            f"筛出 {dl_cnt} 部可一键补缺下载，{no_cnt} 部暂无合格资源（可直接退订）"
+            f"筛出 {dl_cnt} 部可一键补缺下载，{no_cnt} 部在所选站点暂无合格资源"
         )
     except Exception as exc:
         log.exception("批量资源梳理任务失败")
@@ -1854,6 +1898,174 @@ async def start_batch_resource_audit(
     return get_batch_audit_status(audit_id) or {"audit_id": audit_id, "status": "completed", "total": 0}
 
 
+def _extract_payload_covered_episodes(
+    payload: dict[str, Any],
+    idx: int,
+    item: dict[str, Any],
+) -> list[int]:
+    """提取单个候选种子的实际覆盖集号（兼容存量缓存与直传载荷，绝不盲目扩为整季）。"""
+    from app.clients.moviepilot import parse_episode_str
+
+    raw_cov = payload.get("covered_episodes")
+    if isinstance(raw_cov, (list, tuple, set)) and raw_cov:
+        eps = sorted({int(x) for x in raw_cov if str(x).isdigit() and int(x) > 0})
+        if eps:
+            return eps
+
+    sel_torrents = item.get("selected_torrents")
+    if isinstance(sel_torrents, list) and 0 <= idx < len(sel_torrents):
+        st_obj = sel_torrents[idx]
+        if isinstance(st_obj, dict):
+            st_cov = st_obj.get("covered_episodes")
+            if isinstance(st_cov, (list, tuple, set)) and st_cov:
+                eps = sorted({int(x) for x in st_cov if str(x).isdigit() and int(x) > 0})
+                if eps:
+                    return eps
+
+    t_info = payload.get("torrent_info") if isinstance(payload.get("torrent_info"), dict) else {}
+    meta_info = t_info.get("meta_info") if isinstance(t_info.get("meta_info"), dict) else {}
+    meta_eps = meta_info.get("episode_list")
+    parsed_set: set[int] = set()
+    if isinstance(meta_eps, (list, tuple, set)) and meta_eps:
+        parsed_set = {int(x) for x in meta_eps if str(x).isdigit() and int(x) > 0}
+    if not parsed_set:
+        parsed_set = {
+            int(x)
+            for x in parse_episode_str(str(t_info.get("episodes") or t_info.get("title") or ""))
+            if int(x) > 0
+        }
+
+    missing_set = {
+        int(x) for x in (item.get("missing_episodes") or []) if str(x).isdigit() and int(x) > 0
+    }
+    if parsed_set:
+        hit = sorted(parsed_set & missing_set) if missing_set else sorted(parsed_set)
+        return hit or sorted(parsed_set)
+
+    all_payloads = item.get("_selected_payloads") or []
+    if isinstance(all_payloads, list) and len(all_payloads) == 1:
+        item_cov = [int(x) for x in (item.get("covered_episodes") or []) if str(x).isdigit() and int(x) > 0]
+        if item_cov:
+            return sorted(set(item_cov))
+        if missing_set and bool(payload.get("is_season_pack")):
+            return sorted(missing_set)
+    return []
+
+
+def _is_uncertain_submit_error(exc: BaseException) -> bool:
+    """判断提交异常是否属于‘结果待确认’（超时或传输中断，MP 可能已接收），与明确业务拒绝区分。"""
+    import httpx
+
+    if isinstance(exc, (ValueError, RuntimeError)):
+        return False
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (408, 502, 503, 504)
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx.TransportError)):
+        return True
+    cls_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return any(tok in cls_name or tok in msg for tok in ("timeout", "timed out", "deadline exceeded", "超时"))
+
+
+def _is_payload_in_mp_queue_or_history(
+    payload: dict[str, Any],
+    records: list[dict[str, Any]],
+    *,
+    item_is_movie: bool,
+    item_tid: str,
+    item_name: str,
+    item_season: int | None,
+    covered_eps: list[int],
+    ignore_completed_seeding: bool = False,
+) -> bool:
+    """核对某个候选种子请求是否已出现在 MoviePilot 活跃队列或下载记录中。"""
+    from app.clients.moviepilot import parse_episode_str
+
+    t_info = payload.get("torrent_info") if isinstance(payload.get("torrent_info"), dict) else {}
+    p_url = str(t_info.get("enclosure") or t_info.get("download_url") or "").strip()
+    p_title = str(t_info.get("title") or payload.get("title") or "").strip()
+    p_title_cf = re.sub(r"\s+", " ", p_title).casefold()
+    name_cf = (item_name or "").strip().casefold()
+    cov_set = set(covered_eps or [])
+
+    failed_states = {"failed", "fail", "error", "cancelled", "canceled", "aborted", "abort", "deleted", "delete"}
+    done_states = {"seeding", "uploading", "completed", "finished", "done"}
+
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        st = str(rec.get("state") or rec.get("status") or "").strip().lower()
+        if st in failed_states:
+            continue
+        if ignore_completed_seeding and st in done_states:
+            continue
+
+        r_url = str(rec.get("enclosure") or rec.get("download_url") or "").strip()
+        if p_url and r_url and p_url == r_url:
+            return True
+
+        r_title = str(
+            rec.get("torrent_name")
+            or rec.get("title")
+            or rec.get("name")
+            or ""
+        ).strip()
+        r_title_cf = re.sub(r"\s+", " ", r_title).casefold()
+        if p_title_cf and len(p_title_cf) >= 4 and r_title_cf and p_title_cf == r_title_cf:
+            return True
+
+        media_obj = (
+            rec.get("media")
+            if isinstance(rec.get("media"), dict)
+            else (rec.get("media_info") if isinstance(rec.get("media_info"), dict) else {})
+        )
+        r_tid = str(
+            rec.get("tmdb_id")
+            or rec.get("tmdbid")
+            or media_obj.get("tmdb_id")
+            or media_obj.get("tmdbid")
+            or ""
+        ).strip()
+        r_media_name = str(media_obj.get("title") or rec.get("title") or rec.get("name") or "").strip().casefold()
+
+        identity_ok = False
+        if item_tid and r_tid and r_tid == item_tid:
+            identity_ok = True
+        elif not r_tid and name_cf and len(name_cf) >= 2 and name_cf in r_media_name:
+            identity_ok = True
+        if not identity_ok:
+            continue
+
+        if item_is_movie:
+            return True
+
+        raw_sn = rec.get("season") if rec.get("season") is not None else media_obj.get("season")
+        if raw_sn is None and rec.get("seasons"):
+            m_sns = _ACTIVE_TV_SEASON_RE.search(str(rec.get("seasons")))
+            if m_sns:
+                raw_sn = m_sns.group(1) or m_sns.group(2)
+        dl_season: int | None = None
+        if raw_sn is not None and str(raw_sn).strip().isdigit():
+            dl_season = int(str(raw_sn).strip())
+        else:
+            m_sn = _ACTIVE_TV_SEASON_RE.search(r_title)
+            if m_sn:
+                dl_season = int(m_sn.group(1) or m_sn.group(2))
+        if dl_season is not None and item_season is not None and dl_season != item_season:
+            continue
+
+        r_eps = set(parse_episode_str(str(rec.get("episodes") or r_title or "")))
+        if cov_set:
+            if r_eps and cov_set.issubset(r_eps):
+                return True
+            if not r_eps and bool(payload.get("is_season_pack")) and p_title_cf and p_title_cf in r_title_cf:
+                return True
+        else:
+            if not r_eps:
+                return True
+    return False
+
+
 async def execute_batch_subscription_gap_fill(
     db: AsyncSession,
     *,
@@ -1862,35 +2074,39 @@ async def execute_batch_subscription_gap_fill(
 ) -> dict[str, Any]:
     """针对前面已通过 MoviePilot 搜寻出的合格站点资源，一键批量推送补缺下载。
 
-    支持两种来源：
-    1. 统一查询持久化缓存（`audit_id` 为空或 `"unified"`）：直接从 `sub_resource_audit_cache_v1` 提取对应 `sub_ids` 的优选种子推送；
-    2. 专项梳理会话（传入具体 `audit_id`）：从对应 `_audit_jobs[audit_id]` 中提取推送。
+    严格遵循逐种子回执与实际覆盖集号约束：
+    - 区分「明确接收 (accepted)」「明确拒绝 (rejected)」「结果待确认 (unverified)」；
+    - 仅对明确接收的集号清理冲突整理历史（explicit_only=True，保护同季其他集记录）；
+    - 提交超时等结果待确认情况先核对队列与下载记录，保留原请求供后续复查，严禁立即换种重推防重复下载。
     """
     target_set = {int(x) for x in (sub_ids or []) if str(x).isdigit()}
     if not target_set:
         return {"ok": False, "message": "未勾选任何需要推送下载的作品"}
 
-    res_cache = await load_resource_audit_cache(db)
-    targets: list[dict[str, Any]] = []
-    snap = await load_unified_snapshot(db)
-    snap_map: dict[int, dict[str, Any]] = {}
-    if snap and isinstance(snap.get("subscriptions"), list):
-        for s in snap["subscriptions"]:
-            if s.get("id") is not None:
-                snap_map[int(s["id"])] = s
+    job = None
+    if audit_id and audit_id != "unified":
+        job = _audit_jobs.get(audit_id)
+        if not job:
+            return {"ok": False, "message": "本次梳理记录已失效，请重新梳理后推送"}
 
-    if audit_id and audit_id != "unified" and audit_id in _audit_jobs:
-        job = _audit_jobs[audit_id]
+    res_cache = await load_resource_audit_cache(db)
+    snap = await load_unified_snapshot(db)
+    snap_map = {
+        int(row["id"]): row for row in (snap or {}).get("subscriptions", [])
+        if str(row.get("id")).isdigit() and int(row["id"]) in target_set
+    }
+    targets: list[dict[str, Any]] = []
+    poisoned_blocked = False
+    if job is not None:
         targets = [
             item
             for item in job.get("items", [])
             if int(item.get("id") or 0) in target_set
-            and item.get("audit_status") == "downloadable"
-            and item.get("_selected_payloads")
+            and item.get("audit_status") in ("downloadable", "unverified")
+            and (item.get("_selected_payloads") or item.get("_pending_unverified_payloads"))
+            and (item.get("media_type") == "movie" or _subscription_season(item.get("season")))
         ]
     else:
-        # 从统一查询缓存中按 sub_id 查找（结合快照中的 tmdb_id/season 辅助查找）
-        poisoned_blocked = False
         for sid in target_set:
             s_meta = snap_map.get(sid) or {}
             hit = _lookup_item_in_resource_cache(
@@ -1904,15 +2120,13 @@ async def execute_batch_subscription_gap_fill(
                 poisoned_blocked = True
                 continue
             if (
-                hit
-                and hit.get("audit_status") == "downloadable"
-                and hit.get("_selected_payloads")
+                s_meta and s_meta.get("tmdb_id") and hit
+                and hit.get("audit_status") in ("downloadable", "unverified")
+                and (hit.get("_selected_payloads") or hit.get("_pending_unverified_payloads"))
             ):
                 targets.append(hit)
 
     if not targets:
-        if audit_id and audit_id != "unified":
-            poisoned_blocked = False
         if poisoned_blocked:
             return {
                 "ok": False,
@@ -1938,53 +2152,207 @@ async def execute_batch_subscription_gap_fill(
     tmdb_fallback: TMDBClient | None = None
     fallback_category_plans: dict[str, dict[str, Any]] | None = None
     pushed_count = 0
+    partial_count = 0
+    unverified_count = 0
     retried_success_count = 0
     skipped_active_count = 0
     failed_count = 0
     cleared_transfer_total = 0
     cache_dirty = False
     details: list[dict[str, Any]] = []
+    cached_download_history: list[dict[str, Any]] | None = None
 
-    async def _submit_payloads(
+    async def _get_dl_history(force: bool = False) -> list[dict[str, Any]]:
+        nonlocal cached_download_history
+        if cached_download_history is None or force:
+            if hasattr(mp, "get_download_history"):
+                try:
+                    cached_download_history = list(await mp.get_download_history(page=1, count=50) or [])
+                except Exception:
+                    cached_download_history = []
+            else:
+                cached_download_history = []
+        return cached_download_history
+
+    async def _submit_payloads_with_receipts(
         payloads: list[dict[str, Any]],
-    ) -> tuple[int, list[str], list[str], list[str], set[tuple[str, str]]]:
-        pushed = 0
-        errs: list[str] = []
+        *,
+        item: dict[str, Any],
+        item_is_movie: bool,
+        item_tid: str,
+        item_name: str,
+        item_season: int | None,
+        cur_active_downloads: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        nonlocal active_downloads
+        receipts: list[dict[str, Any]] = []
+        accepted_eps: set[int] = set()
+        rejected_eps: set[int] = set()
+        unverified_eps: set[int] = set()
+        accepted_payloads: list[dict[str, Any]] = []
+        rejected_payloads: list[dict[str, Any]] = []
+        unverified_payloads: list[dict[str, Any]] = []
+        already_queued_count = 0
         sites_seen: list[str] = []
         p_titles: list[str] = []
+        errs: list[str] = []
         failed_keys: set[tuple[str, str]] = set()
-        for payload in payloads:
+
+        for p_idx, payload in enumerate(payloads):
             m_info = payload.get("media_info") or {}
             t_info = payload.get("torrent_info") or {}
-            site_label = str(t_info.get("site_name") or t_info.get("site") or "PT").strip()
+            cov_eps = [] if item_is_movie else _extract_payload_covered_episodes(payload, p_idx, item)
+            enriched_payload = {
+                **payload,
+                "covered_episodes": cov_eps,
+            }
+            site_label = str(
+                payload.get("site_name") or t_info.get("site_name") or t_info.get("site") or "PT"
+            ).strip()
             if site_label and site_label not in sites_seen:
                 sites_seen.append(site_label)
+            t_title = str(t_info.get("title") or payload.get("title") or item_name).strip()
             m_title = str(m_info.get("title") or "").strip()
             if m_title:
                 p_titles.append(m_title)
-            pkey = (str(t_info.get("enclosure") or "").strip(), str(t_info.get("title") or "").strip())
+            pkey = (str(t_info.get("enclosure") or "").strip(), t_title)
+
+            # 若该具体种子已在当前队列（或下载历史对账命中原待确认请求），直接免重推
+            check_records = list(cur_active_downloads)
+            if payload.get("_was_unverified"):
+                check_records = check_records + await _get_dl_history()
+            if _is_payload_in_mp_queue_or_history(
+                enriched_payload,
+                check_records,
+                item_is_movie=item_is_movie,
+                item_tid=item_tid,
+                item_name=item_name,
+                item_season=item_season,
+                covered_eps=cov_eps,
+                ignore_completed_seeding=not bool(payload.get("_was_unverified")),
+            ):
+                already_queued_count += 1
+                receipts.append({
+                    "title": t_title,
+                    "site": site_label,
+                    "covered_episodes": cov_eps,
+                    "status": "already_queued",
+                    "message": "队列或下载记录中已找到原任务，跳过重复推送",
+                })
+                continue
+
             try:
                 reply = await mp.submit_download(m_info, t_info)
                 if isinstance(reply, dict) and reply.get("success") is True:
-                    pushed += 1
+                    accepted_payloads.append(enriched_payload)
+                    accepted_eps.update(cov_eps)
+                    receipts.append({
+                        "title": t_title,
+                        "site": site_label,
+                        "covered_episodes": cov_eps,
+                        "status": "accepted",
+                        "message": sanitize_text_no_secrets(str(reply.get("message") or "MoviePilot 已接收")),
+                    })
                 else:
                     raw_msg = str(reply.get("message") if isinstance(reply, dict) else reply or "MP 未返回成功")
                     msg = sanitize_text_no_secrets(raw_msg)
+                    rejected_payloads.append(enriched_payload)
+                    rejected_eps.update(cov_eps)
                     errs.append(f"[{site_label}] {msg}")
                     failed_keys.add(pkey)
+                    receipts.append({
+                        "title": t_title,
+                        "site": site_label,
+                        "covered_episodes": cov_eps,
+                        "status": "rejected",
+                        "message": msg,
+                    })
             except Exception as exc:
-                errs.append(f"[{site_label}] {sanitize_text_no_secrets(str(exc))}")
-                failed_keys.add(pkey)
-        return pushed, errs, sites_seen, p_titles, failed_keys
+                clean_err = sanitize_text_no_secrets(str(exc))
+                if _is_uncertain_submit_error(exc):
+                    # 提交超时或传输未知：先核对最新活跃队列与下载历史，防止 MP 实际已接收后重复推送
+                    found_in_mp = False
+                    try:
+                        fresh_q = await mp.get_active_downloads()
+                        if isinstance(fresh_q, list):
+                            active_downloads = fresh_q
+                            cur_active_downloads = fresh_q
+                    except Exception:
+                        fresh_q = cur_active_downloads
+                    dl_hist = await _get_dl_history(force=True)
+                    found_in_mp = _is_payload_in_mp_queue_or_history(
+                        enriched_payload,
+                        list(fresh_q or []) + list(dl_hist or []),
+                        item_is_movie=item_is_movie,
+                        item_tid=item_tid,
+                        item_name=item_name,
+                        item_season=item_season,
+                        covered_eps=cov_eps,
+                        ignore_completed_seeding=False,
+                    )
+                    if found_in_mp:
+                        accepted_payloads.append(enriched_payload)
+                        accepted_eps.update(cov_eps)
+                        receipts.append({
+                            "title": t_title,
+                            "site": site_label,
+                            "covered_episodes": cov_eps,
+                            "status": "accepted",
+                            "confirmed_after_timeout": True,
+                            "message": "提交响应超时，经核对队列/下载记录已找到原任务，确认接收",
+                        })
+                    else:
+                        unverified_payload = {
+                            **enriched_payload,
+                            "_was_unverified": True,
+                            "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                        unverified_payloads.append(unverified_payload)
+                        unverified_eps.update(cov_eps)
+                        u_msg = f"提交超时，结果待确认（{clean_err}）；已保留原请求供后续复查，暂不换种重推"
+                        errs.append(f"[{site_label}] {u_msg}")
+                        receipts.append({
+                            "title": t_title,
+                            "site": site_label,
+                            "covered_episodes": cov_eps,
+                            "status": "unverified",
+                            "message": u_msg,
+                        })
+                else:
+                    rejected_payloads.append(enriched_payload)
+                    rejected_eps.update(cov_eps)
+                    errs.append(f"[{site_label}] {clean_err}")
+                    failed_keys.add(pkey)
+                    receipts.append({
+                        "title": t_title,
+                        "site": site_label,
+                        "covered_episodes": cov_eps,
+                        "status": "rejected",
+                        "message": clean_err,
+                    })
+
+        return {
+            "receipts": receipts,
+            "accepted_payloads": accepted_payloads,
+            "rejected_payloads": rejected_payloads,
+            "unverified_payloads": unverified_payloads,
+            "already_queued_count": already_queued_count,
+            "accepted_episodes": sorted(accepted_eps),
+            "rejected_episodes": sorted(rejected_eps - accepted_eps),
+            "unverified_episodes": sorted(unverified_eps - accepted_eps),
+            "sites_seen": sites_seen,
+            "payload_titles": p_titles,
+            "errors": errs,
+            "failed_keys": failed_keys,
+        }
 
     try:
-        active_downloads: list[dict[str, Any]] = []
         try:
-            dl_res = await mp.get_active_downloads()
-            if isinstance(dl_res, list):
-                active_downloads = dl_res
-        except Exception as dl_err:
-            log.warning("批量补缺推送前获取 MP 活跃下载队列失败（继续执行推送）: %s", dl_err)
+            active_downloads = await mp.get_active_downloads()
+        except Exception:
+            msg = "未能读取 MoviePilot 活跃下载队列，本次未推送。请恢复连接后重试。"
+            update_batch_action_progress(status="failed", fail_count=total_targets, message=msg)
+            return {"ok": False, "message": msg, "pushed_count": 0, "failed_count": total_targets}
 
         for idx, item in enumerate(targets):
             item_name = str(item.get("name") or f"#{item.get('id')}")
@@ -1999,48 +2367,128 @@ async def execute_batch_subscription_gap_fill(
                 message=f"正在推送第 {idx + 1}/{total_targets} 部（已完成 {idx} 部）：《{item_name}》...",
             )
 
-            # 推送前活跃队列二次防重：已在下载中的作品直接跳过，避免重复下种
-            already_active = (
-                _is_movie_in_active_downloads(active_downloads, item_tid, item_name)
-                if item_is_movie
-                else _is_tv_season_in_active_downloads(active_downloads, item_tid, item_name, item_season or 1)
-            )
-            if already_active:
+            # 组装待处理种子：优先核对上次提交超时的 _pending_unverified_payloads，再拼接尚未推送的 _selected_payloads
+            prev_unverified = list(item.get("_pending_unverified_payloads") or [])
+            base_selected = list(item.get("_selected_payloads") or [])
+            if prev_unverified:
+                seen_pkeys = {
+                    (
+                        str((p.get("torrent_info") or {}).get("enclosure") or "").strip(),
+                        str((p.get("torrent_info") or {}).get("title") or "").strip(),
+                    )
+                    for p in prev_unverified
+                }
+                combined_payloads = [
+                    {**p, "_was_unverified": True} for p in prev_unverified
+                ] + [
+                    p
+                    for p in base_selected
+                    if (
+                        str((p.get("torrent_info") or {}).get("enclosure") or "").strip(),
+                        str((p.get("torrent_info") or {}).get("title") or "").strip(),
+                    )
+                    not in seen_pkeys
+                ]
+            else:
+                combined_payloads = base_selected
+
+            # 电影或单整季包在无待核对分集时，若整部已在活跃队列则直接跳过
+            if item_is_movie and _is_movie_in_active_downloads(active_downloads, item_tid, item_name):
                 skipped_active_count += 1
                 item["audit_status"] = "already_queued"
-                item["reason"] = (
-                    "该电影当前已在 MoviePilot 活跃下载队列中，已跳过重复推送"
-                    if item_is_movie
-                    else f"该剧 S{(item_season or 1):02d} 当前已在 MoviePilot 活跃下载队列中，已跳过重复推送"
-                )
+                item["_pending_unverified_payloads"] = []
+                item["reason"] = "该电影当前已在 MoviePilot 活跃下载队列中，已跳过重复推送"
                 _store_item_in_resource_cache(res_cache, item)
                 cache_dirty = True
                 details.append({
                     "sub_id": item["id"],
                     "name": item["name"],
                     "ok": True,
+                    "status": "already_queued",
                     "skipped_active": True,
                     "pushed": 0,
                     "cleared_transfer_count": 0,
+                    "torrent_receipts": [],
                 })
-                update_batch_action_progress(
-                    processed=idx + 1,
-                    success_count=pushed_count,
-                    fail_count=failed_count,
-                    progress_pct=min(99, int(100 * (idx + 1) / max(1, total_targets))),
-                    message=f"已处理 {idx + 1}/{total_targets} 部：《{item_name}》已在队列中跳过 (已推 {pushed_count} · 跳过 {skipped_active_count} · 失败 {failed_count})",
-                )
                 continue
 
-            sub_pushed, sub_errs, sites_tried, payload_titles, failed_keys = await _submit_payloads(
-                list(item.get("_selected_payloads") or [])
+            if (
+                not item_is_movie
+                and not prev_unverified
+                and len(combined_payloads) <= 1
+                and _is_tv_season_in_active_downloads(active_downloads, item_tid, item_name, item_season or 1)
+                and not _extract_payload_covered_episodes(combined_payloads[0], 0, item)
+            ):
+                skipped_active_count += 1
+                item["audit_status"] = "already_queued"
+                item["reason"] = f"该剧 S{(item_season or 1):02d} 当前已在 MoviePilot 活跃下载队列中，已跳过重复推送"
+                _store_item_in_resource_cache(res_cache, item)
+                cache_dirty = True
+                details.append({
+                    "sub_id": item["id"],
+                    "name": item["name"],
+                    "ok": True,
+                    "status": "already_queued",
+                    "skipped_active": True,
+                    "pushed": 0,
+                    "cleared_transfer_count": 0,
+                    "torrent_receipts": [],
+                })
+                continue
+
+            outcome = await _submit_payloads_with_receipts(
+                combined_payloads,
+                item=item,
+                item_is_movie=item_is_movie,
+                item_tid=item_tid,
+                item_name=item_name,
+                item_season=item_season,
+                cur_active_downloads=active_downloads,
             )
+
+            sub_accepted = len(outcome["accepted_payloads"])
+            sub_rejected = len(outcome["rejected_payloads"])
+            sub_unverified = len(outcome["unverified_payloads"])
+            sub_already_q = int(outcome["already_queued_count"])
+            sub_errs = list(outcome["errors"])
+            sites_tried = list(outcome["sites_seen"])
+            payload_titles = list(outcome["payload_titles"])
+            failed_keys = set(outcome["failed_keys"])
+            accepted_eps = set(outcome["accepted_episodes"])
+            receipts = list(outcome["receipts"])
             retried_live = False
 
-            # 缓存种子全部推送失败时，自动触发一次实时重搜并换有效活种重试（防范 PT 站短时效签名直链过期或单站临时失效）
-            if sub_pushed == 0 and item_tid.isdigit():
+            # 若所有待推项均已在队列或下载记录中找到（如上次超时任务本次复查确认已在队列），不再重复推送
+            if sub_accepted == 0 and sub_rejected == 0 and sub_unverified == 0 and sub_already_q > 0:
+                skipped_active_count += 1
+                item["audit_status"] = "already_queued"
+                item["_pending_unverified_payloads"] = []
+                item["reason"] = "经核对 MoviePilot 队列/下载记录，原任务已在下载中，无需重复推送"
+                _store_item_in_resource_cache(res_cache, item)
+                cache_dirty = True
+                details.append({
+                    "sub_id": item["id"],
+                    "name": item["name"],
+                    "ok": True,
+                    "status": "already_queued",
+                    "skipped_active": True,
+                    "pushed": 0,
+                    "cleared_transfer_count": 0,
+                    "torrent_receipts": receipts,
+                })
+                continue
+
+            # 仅当全部候选均被【明确拒绝】（0 接收、0 待确认、0 已在队列）时，才允许实时重搜换种重试；
+            # 一旦存在提交超时（unverified），严禁立即换种以防重复下载！
+            if (
+                sub_accepted == 0
+                and sub_unverified == 0
+                and sub_already_q == 0
+                and sub_rejected > 0
+                and item_tid.isdigit()
+            ):
                 log.warning(
-                    "[订阅补缺 %s] 缓存种子提交失败（站点: %s），自动触发实时重搜回退: %s",
+                    "[订阅补缺 %s] 缓存种子被明确拒绝（站点: %s），自动触发实时重搜回退: %s",
                     item_name,
                     "/".join(sites_tried) or "未知",
                     "; ".join(sub_errs),
@@ -2113,20 +2561,34 @@ async def execute_batch_subscription_gap_fill(
                         ]
                         if fresh_payloads:
                             retried_live = True
-                            r_pushed, r_errs, r_sites, r_titles, _ = await _submit_payloads(fresh_payloads)
-                            for s_lbl in r_sites:
+                            r_out = await _submit_payloads_with_receipts(
+                                fresh_payloads,
+                                item=fresh_item,
+                                item_is_movie=item_is_movie,
+                                item_tid=item_tid,
+                                item_name=item_name,
+                                item_season=item_season,
+                                cur_active_downloads=active_downloads,
+                            )
+                            for s_lbl in r_out["sites_seen"]:
                                 if s_lbl not in sites_tried:
                                     sites_tried.append(s_lbl)
-                            if r_pushed > 0:
-                                sub_pushed = r_pushed
-                                retried_success_count += 1
-                                payload_titles = r_titles or payload_titles
+                            receipts.extend(r_out["receipts"])
+                            if len(r_out["accepted_payloads"]) > 0 or len(r_out["unverified_payloads"]) > 0:
+                                sub_accepted = len(r_out["accepted_payloads"])
+                                sub_rejected = len(r_out["rejected_payloads"])
+                                sub_unverified = len(r_out["unverified_payloads"])
+                                accepted_eps.update(r_out["accepted_episodes"])
+                                outcome = r_out
+                                if sub_accepted > 0:
+                                    retried_success_count += 1
+                                payload_titles = r_out["payload_titles"] or payload_titles
                                 item["selected_torrents"] = fresh_item.get("selected_torrents") or []
                                 item["plan_summary"] = fresh_item.get("plan_summary") or ""
                                 item["_selected_payloads"] = fresh_payloads
                                 item["checked_at"] = fresh_item.get("checked_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            elif r_errs:
-                                sub_errs.append("实时重搜重试仍失败：" + "; ".join(r_errs))
+                            elif r_out["errors"]:
+                                sub_errs.append("实时重搜重试仍失败：" + "; ".join(r_out["errors"]))
                     elif fresh_item and fresh_item.get("audit_status") == "no_resource":
                         retried_live = True
                         fresh_reason = str(fresh_item.get("reason") or "实时重搜当前无合格可用资源")
@@ -2136,84 +2598,141 @@ async def execute_batch_subscription_gap_fill(
                         item["plan_summary"] = ""
                         item["selected_torrents"] = []
                         item["_selected_payloads"] = []
+                        item["_pending_unverified_payloads"] = []
                         item["checked_at"] = fresh_item.get("checked_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         _store_item_in_resource_cache(res_cache, item)
                         cache_dirty = True
                 except Exception as retry_exc:
                     log.warning("[订阅补缺 %s] 失败后实时重搜异常: %s", item_name, retry_exc)
 
+            # 仅对【明确接收 (accepted)】的覆盖集号清理冲突整理历史（explicit_only=True，保护同季其他集记录）
             item_cleared_transfer = 0
-            if sub_pushed > 0:
-                # 对齐独立补缺模块：电视剧推送成功后立即清理 MP「媒体整理」该季旧转移记录（仅删记录，绝不删实体文件）
-                if not item_is_movie and hasattr(mp, "clear_transfer_history_for_episodes"):
+            sorted_accepted_eps = sorted(accepted_eps)
+            if sub_accepted > 0 and not item_is_movie and sorted_accepted_eps and hasattr(mp, "clear_transfer_history_for_episodes"):
+                try:
+                    aliases = list(dict.fromkeys([t for t in [item_name, *payload_titles] if t]))
                     try:
-                        aliases = list(dict.fromkeys([t for t in [item_name, *payload_titles] if t]))
-                        try:
-                            clean_res = await mp.clear_transfer_history_for_episodes(
-                                title=item_name,
-                                season=item_season or 1,
-                                episodes=None,
-                                explicit_only=False,
-                                tmdb_id=item_tid or None,
-                                title_aliases=aliases,
-                            )
-                        except TypeError:
-                            clean_res = await mp.clear_transfer_history_for_episodes(
-                                title=item_name,
-                                season=item_season or 1,
-                                episodes=None,
-                            )
-                        if isinstance(clean_res, dict):
-                            item_cleared_transfer = int(clean_res.get("cleared_count") or 0)
-                            cleared_transfer_total += item_cleared_transfer
-                            if item_cleared_transfer > 0:
-                                log.info(
-                                    "[订阅补缺 %s S%02d] 推送下载后已清理 MoviePilot「媒体整理」中 %d 条转移记录（仅删记录，不删实体文件）",
-                                    item_name,
-                                    item_season or 1,
-                                    item_cleared_transfer,
-                                )
-                    except Exception as clean_err:
-                        log.warning(
-                            "[订阅补缺 %s] 推送下载后清理 MoviePilot 转移历史记录异常（不阻断下载）: %s",
-                            item_name,
-                            clean_err,
+                        clean_res = await mp.clear_transfer_history_for_episodes(
+                            title=item_name,
+                            season=item_season or 1,
+                            episodes=sorted_accepted_eps,
+                            explicit_only=True,
+                            tmdb_id=item_tid or None,
+                            title_aliases=aliases,
                         )
+                    except TypeError:
+                        clean_res = await mp.clear_transfer_history_for_episodes(
+                            title=item_name,
+                            season=item_season or 1,
+                            episodes=sorted_accepted_eps,
+                            explicit_only=True,
+                        )
+                    if isinstance(clean_res, dict):
+                        item_cleared_transfer = int(clean_res.get("cleared_count") or 0)
+                        cleared_transfer_total += item_cleared_transfer
+                        if item_cleared_transfer > 0:
+                            log.info(
+                                "[订阅补缺 %s S%02d] 仅针对已接收集号 %s 清理了 %d 条冲突转移记录（保护同季其他集）",
+                                item_name,
+                                item_season or 1,
+                                sorted_accepted_eps,
+                                item_cleared_transfer,
+                            )
+                except Exception as clean_err:
+                    log.warning(
+                        "[订阅补缺 %s] 清理指定集号转移历史异常（不阻断下载）: %s",
+                        item_name,
+                        clean_err,
+                    )
 
+            # 区分完全接收、部分接收、待确认与全部失败，持久化未决原请求供后续复查
+            has_partial_issue = (sub_rejected > 0 or sub_unverified > 0)
+            if sub_accepted > 0 and not has_partial_issue:
                 pushed_count += 1
+                item_status = "accepted"
                 item["audit_status"] = "already_queued"
+                item["_pending_unverified_payloads"] = []
                 item["reason"] = (
-                    f"已成功推送 {sub_pushed} 个补缺种子至 MoviePilot 下载队列"
+                    f"已成功接收 {sub_accepted} 个补缺种子"
+                    + (f"（覆盖集号 {sorted_accepted_eps}）" if sorted_accepted_eps else "")
                     + ("（原缓存失效，已自动重搜换种成功）" if retried_live else "")
-                    + (f"（已清 {item_cleared_transfer} 条 MP 转移记录）" if item_cleared_transfer > 0 else "")
+                    + (f"（已清理对应集 {item_cleared_transfer} 条冲突整理记录）" if item_cleared_transfer > 0 else "")
                 )
-                _store_item_in_resource_cache(res_cache, item)
-                cache_dirty = True
+            elif sub_accepted > 0 and has_partial_issue:
+                pushed_count += 1
+                partial_count += 1
+                if sub_unverified > 0:
+                    unverified_count += 1
+                item_status = "partial"
+                item["audit_status"] = "unverified" if sub_unverified > 0 else "downloadable"
+                item["_pending_unverified_payloads"] = list(outcome["unverified_payloads"])
+                item["_selected_payloads"] = list(outcome["rejected_payloads"])
+                parts_desc = [f"已接收 {sub_accepted} 个（集号 {sorted_accepted_eps}）"]
+                if sub_unverified > 0:
+                    parts_desc.append(f"待确认 {sub_unverified} 个（集号 {outcome['unverified_episodes']}）")
+                if sub_rejected > 0:
+                    parts_desc.append(f"被拒绝 {sub_rejected} 个（集号 {outcome['rejected_episodes']}）")
+                item["reason"] = "部分推送完成：" + "，".join(parts_desc)
+            elif sub_unverified > 0:
+                unverified_count += 1
+                item_status = "unverified"
+                item["audit_status"] = "unverified"
+                item["_pending_unverified_payloads"] = list(outcome["unverified_payloads"])
+                item["_selected_payloads"] = list(outcome["rejected_payloads"])
+                item["reason"] = (
+                    f"提交超时，{sub_unverified} 个种子结果待确认"
+                    + (f"（另有 {sub_rejected} 个种子被拒绝）" if sub_rejected > 0 else "")
+                    + "；已保留原请求，再次推送前将先核对队列防重"
+                )
+            else:
+                failed_count += 1
+                item_status = "rejected"
+
+            item["last_torrent_receipts"] = receipts
+            _store_item_in_resource_cache(res_cache, item)
+            cache_dirty = True
+
+            if sub_accepted > 0 or sub_unverified > 0:
                 db.add(OperationLog(
                     action="subscription_gap_fill_push",
-                    status="completed",
+                    status="completed" if (sub_accepted > 0 and not has_partial_issue) else "partial",
                     detail_json=json.dumps({
                         "audit_id": audit_id or "unified",
                         "sub_id": item["id"],
                         "name": item["name"],
                         "media_type": item["media_type"],
                         "season": item.get("season"),
-                        "pushed_torrents": sub_pushed,
+                        "status": item_status,
+                        "pushed_torrents": sub_accepted,
+                        "rejected_torrents": sub_rejected,
+                        "unverified_torrents": sub_unverified,
+                        "accepted_episodes": sorted_accepted_eps,
+                        "rejected_episodes": outcome["rejected_episodes"],
+                        "unverified_episodes": outcome["unverified_episodes"],
                         "retried_live": retried_live,
                         "cleared_transfer_count": item_cleared_transfer,
+                        "torrent_receipts": receipts,
                     }, ensure_ascii=False),
                 ))
                 details.append({
                     "sub_id": item["id"],
                     "name": item["name"],
-                    "ok": True,
-                    "pushed": sub_pushed,
+                    "ok": sub_accepted > 0 and sub_rejected == 0 and sub_unverified == 0,
+                    "status": item_status,
+                    "pushed": sub_accepted,
+                    "accepted_count": sub_accepted,
+                    "rejected_count": sub_rejected,
+                    "unverified_count": sub_unverified,
+                    "accepted_episodes": sorted_accepted_eps,
+                    "rejected_episodes": outcome["rejected_episodes"],
+                    "unverified_episodes": outcome["unverified_episodes"],
                     "sites": sites_tried,
                     "retried_live": retried_live,
                     "cleared_transfer_count": item_cleared_transfer,
+                    "torrent_receipts": receipts,
+                    "error": "; ".join(sub_errs) if sub_errs else "",
                 })
             else:
-                failed_count += 1
                 err_text = "; ".join(sub_errs) or "推送失败"
                 log.warning(
                     "[订阅补缺 %s] 推送最终失败（站点: %s）: %s",
@@ -2225,8 +2744,18 @@ async def execute_batch_subscription_gap_fill(
                     "sub_id": item["id"],
                     "name": item["name"],
                     "ok": False,
+                    "status": "rejected",
+                    "pushed": 0,
+                    "accepted_count": 0,
+                    "rejected_count": sub_rejected,
+                    "unverified_count": 0,
+                    "accepted_episodes": [],
+                    "rejected_episodes": outcome["rejected_episodes"],
+                    "unverified_episodes": [],
                     "sites": sites_tried,
                     "retried_live": retried_live,
+                    "cleared_transfer_count": 0,
+                    "torrent_receipts": receipts,
                     "error": err_text,
                 })
 
@@ -2235,22 +2764,31 @@ async def execute_batch_subscription_gap_fill(
                 success_count=pushed_count,
                 fail_count=failed_count,
                 progress_pct=min(99, int(100 * (idx + 1) / max(1, total_targets))),
-                message=f"已完成 {idx + 1}/{total_targets} 部：《{item_name}》 (成功 {pushed_count} · 失败 {failed_count})",
+                message=(
+                    f"已完成 {idx + 1}/{total_targets} 部：《{item_name}》 "
+                    f"(已接收 {pushed_count} · 待确认 {unverified_count} · 失败 {failed_count})"
+                ),
             )
 
-        if cache_dirty or pushed_count > 0 or skipped_active_count > 0:
+        if cache_dirty or pushed_count > 0 or unverified_count > 0 or skipped_active_count > 0:
             await save_resource_audit_cache(db, res_cache)
             await db.commit()
 
-        msg = f"批量补缺下载完成：成功推送 {pushed_count} 部作品至 MoviePilot 下载队列"
+        summary_parts = [f"接收成功 {pushed_count} 部"]
+        if partial_count > 0:
+            summary_parts.append(f"其中 {partial_count} 部为部分成功")
+        if unverified_count > 0:
+            summary_parts.append(f"结果待确认 {unverified_count} 部（已保留原请求防重）")
         if retried_success_count > 0:
-            msg += f"（其中 {retried_success_count} 部缓存失效已自动重搜换种成功）"
+            summary_parts.append(f"换种重试成功 {retried_success_count} 部")
         if cleared_transfer_total > 0:
-            msg += f"，并同步清理 MP 媒体整理中 {cleared_transfer_total} 条历史转移记录（仅删记录，绝不删实体文件）"
+            summary_parts.append(f"按已接收集号清理冲突整理记录 {cleared_transfer_total} 条")
         if skipped_active_count > 0:
-            msg += f"，跳过 {skipped_active_count} 部已在活跃下载队列中的作品"
+            summary_parts.append(f"已在队列跳过 {skipped_active_count} 部")
         if failed_count > 0:
-            msg += f"，失败 {failed_count} 部"
+            summary_parts.append(f"拒绝/失败 {failed_count} 部")
+        msg = "批量补缺推送结果：" + "，".join(summary_parts)
+
         update_batch_action_progress(
             status="completed",
             processed=total_targets,
@@ -2260,8 +2798,10 @@ async def execute_batch_subscription_gap_fill(
             message=msg,
         )
         return {
-            "ok": pushed_count > 0 or skipped_active_count > 0,
+            "ok": (pushed_count > 0 or skipped_active_count > 0) and failed_count == 0 and unverified_count == 0,
             "pushed_count": pushed_count,
+            "partial_count": partial_count,
+            "unverified_count": unverified_count,
             "retried_success_count": retried_success_count,
             "skipped_active_count": skipped_active_count,
             "cleared_transfer_count": cleared_transfer_total,
