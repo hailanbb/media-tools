@@ -1,5 +1,13 @@
 # MediaFlow 版本管理
 
+## v2.6.31 订阅保护、账本校验与按版本恢复（2026-12-12）
+
+- **订阅和补缺**　保留 S00，拒绝不明季号的联动清源。校验嵌套队列和受理回执，按成功 ID 写回订阅。发布名与集数字段分别解析，未知队列保留在途。部分成功时结合 `partial_success` 与逐项明细处理。
+- **实盘账本**　按路径首段分组，侧栏用 `summary_only=true`。审计支持 `audit_offset` 和 `audit_state`，每页 200 条，待收尾独立计数。实时扫描失败保留已有记录。空壳、剧根收尾计划先认领再执行，省略选择仍执行已确认范围，显式空数组拒绝执行。旧预览请重做。
+- **状态与修复**　初检恢复需要活跃协程。PT 签到按 UTC+8 自然日核对，午前全站未执行才顺延。自动补刮先选可重试项。新增 `gap_fill_episodes.submitted_at` 与 `dismissed_repair_history`，首次启动自动补齐，历史已丢失的 ID 无法追溯重建。
+- **运维**　增加 /api/system/ready、requirements.lock、离线回归入口与备份工具。新版本与历史恢复步骤见 [恢复手册](RECOVERY.md)。九份需求与交互方案同步至本版。
+- **验证范围**　Windows Python 3.11 使用新建虚拟环境与锁定依赖运行默认和扩展共 106 个套件，全部通过。豆瓣代理另有 8 项通过。模拟数据完成 2.6.30 → 2.6.31 → 2.6.30 恢复演练。合成 2,000 个剧根及 4,000 个目录状态，账本构建预热后 10 次中位数约 12 毫秒，不含网盘 I/O。Docker 只完成构建文件与 Compose 静态检查，未验证容器启动或真实网盘操作。
+
 ## v2.6.30 顶部栏豆瓣后 PT 站点自动签到连续 3 日红绿灯看板与实盘账本 CD2 直达降级优化（2026-12-09）
 
 - **顶部状态栏「豆瓣」后新增 PT 站点自动签到连续 3 日健康红绿灯与 7 日双轨看板**　新增 `app/services/pt_signin_service.py`，并在 `MoviePilotClient` 补齐 `get_plugin_config` / `get_plugin_page`，联动 `GET /api/system/health`（支持 `scope=pt_signin` 专项极速重探与 60 秒缓存）：自动采集 MoviePilot「站点自动签到」插件（`AutoSignIn`）的「签到状态」与「登录状态」矩阵及脱敏站点目录，自动过滤剔除公开 BT 站点（`public=True`，如 `Nyaa`、`动漫花园`），仅纳管私有 PT 站点；严格按最近连续 3 日所有启用轨道均成功判定为**绿灯**（`lamp="green"`），任一日失败（如 Token 登录态失效）、签到未确认（`warning`）或未满 3 日记录均判定为**红灯**（`lamp="red"`），并在凌晨定时签到尚未触发（首列全站 `none`）时自动顺延取最近已执行连续 3 日窗口防误报全红。前端在顶部栏「豆瓣」右侧以单行微胶囊条展示「签到 G/T」汇总标签与各 PT 站点红绿灯（红灯异常置顶 + 玫红微光胶囊 + `!` 非纯色警示符，适配暗色、减弱动效与高对比度模式），点击任意站点即打开原生 `<dialog id="ptSigninDetailDialog">` 7 日签/登双轨看板（聚焦所点站点、提供脱敏站点直达与一键同步）。
@@ -189,7 +197,7 @@
 - **缺集与异常**　三个缺集页签与服务端筛选对齐，未识别的筛选值返回 422。整季包缺候选 ID 时核对作品、季号和可用年代线索，可信来源计数冲突保留待核实。异常主卡使用与页签一致的子分类；订阅清理只默认选择明确得到无资源结论的断更项。
 - **性能**　季清单分批预取台账与偏好，归档预检复用任务内分类查询，批量删源预览复用剧根目录与活跃下载清单。页面并行读取季清单和目录组，Tailwind 样式与图标随项目分发。
 - **本地基准**　无台账的缺集任务、内存 SQLite、预热一次后取八次中位数。1、25、100 季清单从 8、128、503 次 SELECT 降至 7、7、7 次，25 季由 89.75 ms 降至 7.40 ms，100 季由 338.34 ms 降至 13.70 ms。归档预检的作品季及目录组分类部分在 1 和 25 季均为 2 次 SELECT。CD2 和 MoviePilot 的真实耗时仍取决于网络和服务端。
-- **文档与验证**　五份模块方案与产品版本同步。`python tests/run_all_tests.py` 包含本版专项，`--extended` 追加其余离线历史套件；`--live` 另行启用真实服务检查。核心入口为 [归档计划回归](tests/test_v260_archive_plans.py)、[缺集清单与身份回归](tests/test_season_query_and_pack_evidence.py)、[界面回归](tests/test_v260_workflow_ui.js) 和 [删源范围回归](tests/test_v2586_discard_show_dir.py)。
+- **文档与验证**　五份模块方案与产品版本同步。`python tests/run_all_tests.py` 包含本版专项，`--extended` 追加其余离线历史套件；`--live` 另行启用真实服务检查。核心入口为 [归档计划回归](mediaflow-win/tests/test_v260_archive_plans.py)、[缺集清单与身份回归](mediaflow-win/tests/test_season_query_and_pack_evidence.py)、[界面回归](mediaflow-win/tests/test_v260_workflow_ui.js) 和 [删源范围回归](mediaflow-win/tests/test_v2586_discard_show_dir.py)。
 - **验收结果**　72 套离线回归通过，含修正后复跑。独立无头 Edge 在 1280 px 与 390 px 下验证了五个模块、键盘切换、缺集空状态、版本徽章和本地静态资源。媒体操作使用模拟盘，未连接生产网盘或下载服务。
 
 ## v2.5.99（2026-12-02，已同步 GitHub）
@@ -1175,11 +1183,8 @@ v2.5.13 按实际缺号精准检索补缺，支持非分段标记容错与批量
 当前联合清理以已初检、能唯一关联到订阅作品及季的独立源季目录为依据。共享目录、无法定位或含子目录的情形保留手工核对入口。字幕及元数据保留，源季目录不自动删除。MoviePilot 搜索接口没有返回完整站点健康信息时，搜索未命中会标注“站点完整性未知”。
 
 
-- 应用版本以 app/config.py 的 VERSION 为准，首页静态版本标记同时更新，运行时从健康接口读取版本。
-- 每次发布先更新 README 版本历史，再提交源码、文档和测试，并创建对应的附注标签。
-- GitHub 主分支维护 mediaflow-win 和 mediaflow-docker 两份共用程序，两份的 app、frontend 和 tests 内容应保持一致。
-- .env、数据库、日志与探针临时目录属于运行数据。程序升级前保存数据库备份，已有数据库中的人工处理标记和条目绑定随程序配置一起管理。
-- 本机开发仓库位于 E:/GoogleAI/emby/mediaflow，GitHub 完整仓库克隆位于 E:/GoogleAI/emby/media-tools。开发仓库的发布标签与 GitHub 标签使用同一版本号，两者提交哈希因目录结构不同而各自独立。
-- 回看旧版本使用 git show v2.5.8，切换版本前先保存当前改动。发布代码后重启本地服务才能载入新的后端程序。
+## 发布与恢复规则
 
-本次验证在 Windows Python 3.11 环境执行离线套件。Docker 镜像与真实网盘删除的端到端验证尚未执行。
+- 应用版本以 app/config.py 的 VERSION 为准，首页由后端注入版本。更新 README、版本记录、需求文档与回归测试后再发布附注标签。
+- 主仓 hailanbb/mediaflow 使用 master 和根目录源码。镜像 hailanbb/media-tools 使用 main，保留 mediaflow-win 与 mediaflow-docker 两个目录。两仓提交哈希独立，按同名标签核对。
+- 运行数据、私有配置和日志不随发布分发。升级与降级按 [恢复手册](RECOVERY.md) 操作。历史版本与旧仓库结构查询 [版本索引](VERSIONS.md)。
